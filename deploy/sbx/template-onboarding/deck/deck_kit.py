@@ -37,7 +37,13 @@ __all__ = [
     "brain", "hands", "store", "queue", "orchestrator", "note",
     "INK", "MUTED", "WHITE", "RULE", "WARN", "ACCENT", "NEUTRAL", "INFRA", "NOTE",
     "W", "H", "MIN_PT", "MSO_ANCHOR", "PP_ALIGN", "MSO_SHAPE", "RGBColor", "Inches", "Pt",
+    "SITE_REFUSE",
 ]
+
+# Site-specific names a deck must never carry (a cluster's or host's own name, an internal domain), as one regex in
+# DECK_REFUSE_HOSTS, set where the deck is built and never committed: the generators' refuse lists stay generic.
+SITE_REFUSE = ([(os.environ["DECK_REFUSE_HOSTS"], "a site-specific host or domain name (DECK_REFUSE_HOSTS)")]
+               if os.environ.get("DECK_REFUSE_HOSTS") else [])
 
 FONT = "Arial"           # sans-serif, present on every renderer
 CODE = "Consolas"        # inline identifiers only; LibreOffice substitutes DejaVu Sans Mono

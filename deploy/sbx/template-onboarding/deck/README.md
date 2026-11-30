@@ -21,5 +21,6 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 
 `DECK_PDF_VIA=soffice` forces LibreOffice; `DECK_PDF_VIA=none` writes the `.pptx` only. The build
-refuses to save a deck holding a 12-digit id, a registry host, an IP address or an internal host
-name.
+refuses to save a deck holding a 12-digit id, a registry host, an IP address or an OpenShift apps
+host name. Site-specific names (a cluster's or host's own name, an internal domain) stay out of the
+repository: set them as one regex in `DECK_REFUSE_HOSTS` where you build, and the build refuses them too.

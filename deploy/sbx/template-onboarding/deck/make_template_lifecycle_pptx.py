@@ -146,12 +146,12 @@ def s_design(d):
 
 def s_architecture(d):
     s = d.slide("One control plane decides; hosts build and run; clients only ask",
-                "Who runs where: the cluster (OpenShift; e.g. ykt3) and the KVM host (bare metal; e.g. bm1)")
+                "Who runs where: the cluster (e.g. an OpenShift cluster) and the KVM host (e.g. a bare-metal server)")
     # The two places, as dashed groups; the client is outside both.
     box(s, 3.75, 1.35, 4.3, 4.95, INFRA, None, [], line_w=1, dash=True)
-    label(s, 3.85, 1.4, 4.0, 0.3, "The cluster (e.g. ykt3)", size=11, align=PP_ALIGN.LEFT)
+    label(s, 3.85, 1.4, 4.0, 0.3, "The cluster (OpenShift)", size=11, align=PP_ALIGN.LEFT)
     box(s, 8.8, 1.35, 4.2, 4.95, INFRA, None, [], line_w=1, dash=True)
-    label(s, 8.9, 1.4, 4.0, 0.3, "The KVM host (e.g. bm1)", size=11, align=PP_ALIGN.LEFT)
+    label(s, 8.9, 1.4, 4.0, 0.3, "The KVM host (bare metal)", size=11, align=PP_ALIGN.LEFT)
     brain(s, 0.4, 1.85, 2.6, 1.1, "Client", ["stock agent or `mocactl`"], size=12)
     orchestrator(s, 4.2, 1.8, 3.4, 1.2, "Control plane", ["catalog, policy, leases"], size=12)
     store(s, 4.4, 3.3, 3.0, 1.05, "Template store", ["catalog, provenance"], size=12)
@@ -541,7 +541,8 @@ if __name__ == "__main__":
                  (r"\d{12}", "an account id or similar 12-digit number"),
                  (r"dkr\.ecr|amazonaws", "a registry host"),
                  (r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", "an IP address"),
-                 (r"apps\.ykt3|\.ibm\.com", "an internal host name"),
+                 (r"\bapps\.[a-z0-9-]+\.[a-z0-9.-]+", "an OpenShift apps host name"),
+                 *SITE_REFUSE,
                  (r"\b[0-9a-f]{64}\b", "a 64-hex value (a token, key or full digest)"),
                  (r"Bearer \S|BEGIN [A-Z ]*(KEY|CERTIFICATE)|kubeconfig|client-key-data",
                   "a credential or kubeconfig detail"),
