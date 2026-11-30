@@ -31,6 +31,7 @@ import {
   cmdEgress,
   cmdEnv,
   cmdLogin,
+  cmdLoginTestUser,
   cmdLogout,
   cmdLs,
   cmdRm,
@@ -43,6 +44,8 @@ import {
   cmdTransferTemplate,
   cmdUntagTemplate,
   failRefresh,
+  resolveSandboxName,
+  SANDBOX_NAME_RE,
   SBX_EXIT,
   type SbxCtx,
 } from './commands.js';
@@ -103,8 +106,8 @@ import { cmdProc, parseProcArgs, PROC_FLAG_OWNER, type ProcArgs } from './proc.j
  */
 export const SBX_ABOUT = `An sbx sandbox is a workspace on the sandbox service, made from a template, where your coding
 agent's commands run in isolated VMs. In a git repository, \`mocactl sbx up\` creates or reuses one,
-copies the working tree into its /workspace and points Claude Code, OpenCode and IBM Bob, in this
-repository, at the sandbox's tools: their reads, edits and commands then run in the sandbox
+copies the working tree into its /workspace and points Claude Code, OpenCode, IBM Bob and Pi, in
+this repository, at the sandbox's tools: their reads, edits and commands then run in the sandbox
 service's VMs, not on this machine (Bob's local tools stay available: it has no deny list). Your
 source files stay as they are, apart from the agent configuration \`up\` adds. The copy is not kept
 in sync: \`mocactl sbx push\` sends later local edits, and \`mocactl sbx pull --apply\` applies the
@@ -125,16 +128,21 @@ a repository's sandbox, in the order you use it:
                                                  log in with the GitHub device flow
                                                  (--control-plane-url: the sandbox service's URL;
                                                  --no-browser: only print the sign-in URL and code)
+  mocactl sbx login --test-user N                log in as test user N with no browser, for tests
+                                                 (--test-user: the user's 1-based index; needs a
+                                                 combined control plane's SH_TEST_USERS, and the
+                                                 shared secret in MOCA_TEST_USER_SECRET)
   mocactl sbx up [--template T] [--name N] [--include-secrets] [--max-push MiB] [--max-file MiB]
                  [--no-agent-config] [--cortex] [--lifetime DURATION]
                                                  in a git repository: create or reuse its sandbox,
                                                  push the working tree, bind it in .sbx/sandbox.json,
-                                                 and point Claude Code, OpenCode and IBM Bob at the
-                                                 sandbox's MCP tools, with their local tools denied
-                                                 (Bob's cannot be: it has no deny list) (merged
-                                                 into .mcp.json, .claude/settings.json,
+                                                 and point Claude Code, OpenCode, IBM Bob and Pi at
+                                                 the sandbox's MCP tools, with their local tools
+                                                 denied (Bob's cannot be: it has no deny list)
+                                                 (merged into .mcp.json, .claude/settings.json,
                                                  opencode.json, .bob/settings.json, .bob/mcp.json,
-                                                 CLAUDE.md, AGENTS.md; a value there that conflicts
+                                                 .pi/mcp.json, .pi/settings.json, CLAUDE.md,
+                                                 AGENTS.md; a value there that conflicts
                                                  stops up before anything is done)
                                                  (a reused sandbox with changes not yet pulled is
                                                  left unpushed, with a warning, and up exits 0)
@@ -144,7 +152,8 @@ a repository's sandbox, in the order you use it:
                                                  created; matched by bare id, so ID:TAG or
                                                  ID@BUILD never reuses one; --name: a new
                                                  sandbox's name, as sbx create's (a second live
-                                                 one of the name is refused); --include-secrets:
+                                                 one of the name is refused; default: a made-up
+                                                 adjective-surname); --include-secrets:
                                                  push .env*, *.pem, *.key and id_* files too;
                                                  --max-push: refuse a tree over MiB, default 256;
                                                  --max-file: refuse a file over MiB, default 12;
@@ -176,9 +185,9 @@ a repository's sandbox, in the order you use it:
                                                  Its shell tool is off, but unified_exec cannot be
                                                  disabled, so local execution is restricted, not
                                                  denied: use Codex's own sandbox_mode as well
-  mocactl sbx mcp [--sandbox ID]                 the stdio MCP server for Claude Code / OpenCode
+  mocactl sbx mcp [--sandbox SANDBOX]            the stdio MCP server for Claude Code / OpenCode
                                                  (--sandbox: the sandbox it serves)
-  mocactl sbx run [--sandbox ID] [--timeout S] [-- CMD ...]   run CMD (or the script on stdin) in /workspace
+  mocactl sbx run [--sandbox SANDBOX] [--timeout S] [-- CMD ...]   run CMD (or the script on stdin) in /workspace
                                                  (CMD's words are quoted, so they run exactly as typed:
                                                  for pipes, $VARS or globs use stdin or -- sh -c '...';
                                                  exit: the command's code; 124 timed out or killed;
@@ -188,7 +197,7 @@ a repository's sandbox, in the order you use it:
                                                  interrupted; --timeout: S seconds, by default and
                                                  at most the sandbox token's lifetime minus 60 s;
                                                  --sandbox: the sandbox to run it in)
-  mocactl sbx put PATH [--sandbox ID]            write stdin to PATH under /workspace
+  mocactl sbx put PATH [--sandbox SANDBOX]       write stdin to PATH under /workspace
                                                  (a refusal before start: retried, 75, as run's;
                                                  --sandbox: the sandbox to write to)
   mocactl sbx pull [--apply] [-o FILE]           the sandbox's changes as a patch, on stdout or in
@@ -201,11 +210,14 @@ a repository's sandbox, in the order you use it:
                                                  id_* stay behind unless --include-secrets;
                                                  --max-push: refuse a tree over MiB, default 256;
                                                  --max-file: refuse a file over MiB, default 12)
-  mocactl sbx ls [--all] [--json]                your sandboxes (--all: everyone's; admins only)
-  mocactl sbx doctor [--sandbox ID] [--json]     check login, sandbox, agent config, exec and recent
+  mocactl sbx ls [--all] [--include-deleted] [--json]
+                                                 your sandboxes (--all: everyone's; admins only;
+                                                 --include-deleted: also those ended by sbx rm)
+  mocactl sbx doctor [--sandbox SANDBOX] [--json]
+                                                 check login, sandbox, agent config, exec and recent
                                                  calls (exit 0 when every check passes, else 1;
                                                  --sandbox: the sandbox to check)
-  mocactl sbx rm [ID] [--keep-config] [--force] [--json]
+  mocactl sbx rm [SANDBOX] [--keep-config] [--force] [--json]
                                                  delete a sandbox (its lease ended first); for the
                                                  bound one, also take back the agent configuration
                                                  sbx up added, and .sbx/ (unless --keep-config)
@@ -222,8 +234,10 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  template, at a TAG or one BUILD (default: default,
                                                  at its default tag); --name: a name sbx ls shows
                                                  (a-z, 0-9 and -, not first; at most 63; unique
-                                                 among your live sandboxes); --label: a key=value
-                                                 label (repeatable, at most 16);
+                                                 among your live sandboxes; default: a made-up
+                                                 adjective-surname, such as eager-hopper);
+                                                 --label: a key=value label (repeatable, at
+                                                 most 16);
                                                  --seed: run the served build's seed, then check
                                                  /workspace is a clean tree (its HEAD becomes the
                                                  baseline pull and rm measure changes from);
@@ -236,10 +250,10 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  14d, 90m or seconds; at least 1 h) without use
                                                  (default: the deployment's, 7 d; at most its
                                                  maximum, 30 d by default)
-  mocactl sbx get [ID] [--json]                  a sandbox's mode, epoch and idle timeout, and its
+  mocactl sbx get [SANDBOX] [--json]             a sandbox's mode, epoch and idle timeout, and its
                                                  lease's state (a lease mode the worker has not
                                                  taken yet is sent again)
-  mocactl sbx mode per-exec|lease|lease+processes [ID] [--idle-timeout S]
+  mocactl sbx mode per-exec|lease|lease+processes [SANDBOX] [--idle-timeout S]
                                                  change the sandbox's mode (an upgrade only from a
                                                  terminal; --idle-timeout: the lease's S idle
                                                  seconds, kept unless given); a
@@ -247,32 +261,32 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  command; a downgrade to per-exec ends the lease;
                                                  lease+processes to lease keeps it and stops the
                                                  tracked processes (it prints those it stopped)
-  mocactl sbx reset [ID]                         end the sandbox's lease: the next command starts a
+  mocactl sbx reset [SANDBOX]                    end the sandbox's lease: the next command starts a
                                                  new guest (/tmp, installs outside /workspace and
                                                  background processes are gone)
-  mocactl sbx proc start [--name N] [--cwd D] [ID] -- CMD ...
+  mocactl sbx proc start [--name N] [--cwd D] [SANDBOX] -- CMD ...
                                                  start CMD as a tracked process, which outlives the
                                                  command (lease+processes only; CMD quoted as run's;
                                                  --cwd: D, inside /workspace; --name: N, unique
                                                  among the running ones); prints its id, name and pid
-  mocactl sbx proc ls [ID] [--json]              the tracked processes: id, name, pid, state
+  mocactl sbx proc ls [SANDBOX] [--json]         the tracked processes: id, name, pid, state
                                                  (running, exited(code) or killed(signal)), age and
                                                  memory; an exited one stays until the lease ends
-  mocactl sbx proc logs (NAME|ID) [--tail N] [--raw] [ID]
+  mocactl sbx proc logs (NAME|ID) [--tail N] [--raw] [SANDBOX]
                                                  the last N lines (--tail, default 200) of a tracked
                                                  process's stdout and stderr; on a terminal its
                                                  control sequences are removed (--raw keeps them;
                                                  piped output is always as written)
-  mocactl sbx proc stop (NAME|ID) [--signal S] [ID]
+  mocactl sbx proc stop (NAME|ID) [--signal S] [SANDBOX]
                                                  send signal S (--signal, default TERM), then kill
                                                  what is left after 10 s; prints its final state
                                                  (the process: its name, or its id, p<n> or n; the
-                                                 last ID is the sandbox's)
-  mocactl sbx token [ID] [--renew-every S] [--json]
+                                                 SANDBOX is the sandbox's)
+  mocactl sbx token [SANDBOX] [--renew-every S] [--json]
                                                  print a fresh sandbox token (15 minutes by default);
                                                  --renew-every: a new line every S seconds until stopped
-  mocactl sbx env [ID]                           shell exports for a direct sandbox/v1 client
-  mocactl sbx egress [ID] [--json | --ndjson | --verify]
+  mocactl sbx env [SANDBOX]                      shell exports for a direct sandbox/v1 client
+  mocactl sbx egress [SANDBOX] [--json | --ndjson | --verify]
                                                  what the sandbox reached through its host's egress
                                                  proxy: per host, and whether the log is complete;
                                                  --ndjson prints the log whose sha256 its end record names;
@@ -282,7 +296,7 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  10 minutes after the end, it is final)
 
 the credentials the host swaps in:
-  mocactl sbx credentials [list] [--json]       the credentials the host swaps into your sandboxes' HTTPS requests
+  mocactl sbx credentials ls|list [--json]      the credentials the host swaps into your sandboxes' HTTPS requests
   mocactl sbx credentials add NAME (--host DEST ... [--kind K] | --preset ID)
                                                  store one (the secret is read from stdin, never argv);
                                                  --host: where it is swapped in, DEST is
@@ -296,7 +310,7 @@ the credentials the host swaps in:
   mocactl sbx credentials delete NAME            delete one
 
 templates: what a sandbox is created from:
-  mocactl sbx templates [--json]                 the templates a sandbox can be created from, with
+  mocactl sbx templates ls [--json]              the templates a sandbox can be created from, with
                                                  their readiness and tags
   mocactl sbx quota [--json]                     your template quotas and use, and your live-sandbox cap
   mocactl sbx policy [--json]                    the deployment's template policy: profiles (envelope,
@@ -417,11 +431,12 @@ admins only:
 --record F (every command that calls the API but token, login, logout and credentials): one
 NDJSON line per HTTP attempt appended to F (0600), with no token, host or free text in it.
 Every command's sandbox commands are also recorded in the flight recorder,
-<state dir>/sbx/<id>.log (0600): one line per attempt (req_id, start, ms, exit, outcome; never
-the command or its output), per tool call for \`sbx mcp\`. MOCACTL_SBX_RUN_ID (optional) labels
-them.
+<state dir>/sbx/<id>.log (0600): one line per attempt (req_id, start, ms, exit, outcome, the
+output byte counts, a failure's gRPC status and wire code; never the command or its output), per
+tool call for \`sbx mcp\`. MOCACTL_SBX_RUN_ID (optional) labels them.
 --json: print the result as JSON on stdout, for a script.
-ID (or --sandbox ID) defaults to the sandbox in the nearest .sbx/sandbox.json. The control plane
+SANDBOX (or --sandbox SANDBOX) is a sandbox's id or its name (create's or up's --name; a name
+that looks like an id is taken as one), and defaults to the sandbox in the nearest .sbx/sandbox.json. The control plane
 comes from --control-plane-url, MOCACTL_SBX_URL, the bound sandbox's, the one remembered at
 login, or the login's own (a login minted by an operator). \`up\` skips the bound sandbox's, and
 rebinds, when this machine has a login for the remembered (or login's) one and none for it. The
@@ -518,9 +533,10 @@ function sbxCommandUsage(words: string[], opts: { forError?: boolean } = {}): st
   const body = commandUsage(SBX_USAGE, '  mocactl sbx ', words);
   if (body === undefined) return undefined;
   const notes = [
-    // A sandbox ID (`[ID]`, `--sandbox ID`), not `--id ID` or `--preset ID`.
-    /\[ID\]|--sandbox ID/.test(body)
-      ? 'ID (or --sandbox ID) defaults to the sandbox in the nearest .sbx/sandbox.json.'
+    // A sandbox (`[SANDBOX]`, `--sandbox SANDBOX`), not `--id ID` or `--preset ID`.
+    /\[SANDBOX\]|--sandbox SANDBOX/.test(body)
+      ? "SANDBOX (or --sandbox SANDBOX) is a sandbox's id or its name, matched among your live\n" +
+        'sandboxes, and defaults to the sandbox in the nearest .sbx/sandbox.json.'
       : undefined,
     /--json\b/.test(body) ? '--json: print the result as JSON on stdout, for a script.' : undefined,
     words[0] !== undefined && !NO_RECORD.has(words[0])
@@ -563,6 +579,8 @@ export interface SbxDeps {
   now?: () => number;
   /** `doctor`'s `claude --version` (default: asked of the `claude` on PATH). */
   claudeVersion?: () => Promise<string | undefined> | string | undefined;
+  /** `doctor`'s `pi --version` (default: asked of the `pi` on PATH). */
+  piVersion?: () => Promise<string | undefined> | string | undefined;
   /** Cortex's agentop, for `up --cortex` and `doctor` in Cortex mode (default: the one on PATH). */
   agentop?: AgentopExec;
   /** `mcp`'s transport (default stdio). */
@@ -615,6 +633,23 @@ function upFallbackUrl(
   );
   const auth = sbxPaths(paths);
   return url && !loadAuth(auth, boundUrl) && loadAuth(auth, url) ? url : undefined;
+}
+
+/**
+ * The sandbox control plane a bare `mocactl sbx` command would use, away from any bound sandbox:
+ * MOCACTL_SBX_URL, then the one `sbx login` remembered, then the login file's own. `--version`
+ * reports it.
+ */
+export function defaultSbxUrl(
+  env: NodeJS.ProcessEnv,
+  home: string = homedir(),
+): string | undefined {
+  return resolveSbxUrl(
+    undefined,
+    env,
+    loadConfig(resolvePaths(env, home)).config,
+    loginControlPlaneUrl(env, home),
+  );
 }
 
 /** Where resolveSbxUrl's answer came from, by the same precedence (and the same `||`). */
@@ -753,6 +788,7 @@ const TEMPLATE_ADMIN_SUBS = ['tag', 'untag', 'edit', 'transfer'];
 /** The `templates` subcommands; their arguments are checked one by one in sbxMain (`quota`: one
  * TARGET). */
 const TEMPLATE_SUBS = [
+  'ls',
   'create',
   'build',
   'show',
@@ -780,9 +816,9 @@ const TEMPLATE_ONE_ID = [
  * and retire's only with --wait). */
 const TAKES_BUILD = ['show', 'follow', 'cancel', 'tag', 'activate', 'retire'];
 const TAKES_TIMEOUT = ['follow', 'create', 'build', 'activate', 'retire'];
-/** The commands that act on one sandbox: `[ID]` as an argument (or `--sandbox ID`). */
+/** The commands that act on one sandbox: `[SANDBOX]` as an argument (or `--sandbox SANDBOX`). */
 const TAKES_ID_ARG = new Set(['rm', 'token', 'env', 'get', 'reset', 'egress']);
-/** The commands that act on one sandbox through `--sandbox ID` only. */
+/** The commands that act on one sandbox through `--sandbox SANDBOX` only. */
 const TAKES_SANDBOX_FLAG = new Set([
   'run',
   'put',
@@ -811,6 +847,7 @@ const SYNC_FLAGS: [
     | 'cortex'
     | 'keep-config'
     | 'no-browser'
+    | 'test-user'
     | 'renew-every'
     | 'seed'
     | 'mode'
@@ -833,6 +870,7 @@ const SYNC_FLAGS: [
   ['cortex', ['up']],
   ['keep-config', ['rm']],
   ['no-browser', ['login']],
+  ['test-user', ['login']],
   ['renew-every', ['token']],
 ];
 
@@ -926,6 +964,7 @@ const SBX_OPTIONS = {
   signal: { type: 'string' },
   label: { type: 'string', multiple: true },
   all: { type: 'boolean' },
+  'include-deleted': { type: 'boolean' },
   json: { type: 'boolean' },
   ndjson: { type: 'boolean' },
   verify: { type: 'boolean' },
@@ -950,6 +989,7 @@ const SBX_OPTIONS = {
   cortex: { type: 'boolean' },
   'keep-config': { type: 'boolean' },
   'no-browser': { type: 'boolean' },
+  'test-user': { type: 'string' },
   host: { type: 'string', multiple: true },
   kind: { type: 'string' },
   preset: { type: 'string' },
@@ -981,7 +1021,7 @@ async function sbxMainWith(
       args: argv,
       allowPositionals: true,
       strict: true,
-      // `proc start [ID] -- CMD`: where `--` was tells the ID from the command.
+      // `proc start [SANDBOX] -- CMD`: where `--` was tells the sandbox from the command.
       tokens: true,
       options: SBX_OPTIONS,
     });
@@ -1180,6 +1220,10 @@ async function sbxMainWith(
     io.err(`sbx: --${flagMisuse[0]} only applies to ${flagMisuse[1].join(' and ')}\n${usage}`);
     return SBX_EXIT.usage;
   }
+  if (values['include-deleted'] !== undefined && command !== 'ls') {
+    io.err(`sbx: --include-deleted only applies to ls\n${usage}`);
+    return SBX_EXIT.usage;
+  }
   if (values.record !== undefined && NO_RECORD.has(command)) {
     io.err(`sbx: ${command} takes no --record (it would record a secret)\n${usage}`);
     return SBX_EXIT.usage;
@@ -1198,7 +1242,7 @@ async function sbxMainWith(
     return SBX_EXIT.usage;
   }
   if (values.template !== undefined && !values.template.trim()) {
-    io.err(`sbx: --template needs a template id (see mocactl sbx templates)\n${usage}`);
+    io.err(`sbx: --template needs a template id (see mocactl sbx templates ls)\n${usage}`);
     return SBX_EXIT.usage;
   }
   if (
@@ -1214,14 +1258,18 @@ async function sbxMainWith(
     return SBX_EXIT.usage;
   }
   // `templates SUB ...` (template lifecycle spec §4), the owner's and admin's actions (§5.1-§5.2,
-  // retire among them; quota TARGET: §5.2), and activate and deactivate (§6.3); bare `templates`
-  // lists them.
+  // retire among them; quota TARGET: §5.2), and activate and deactivate (§6.3); `templates ls`
+  // lists the templates.
   if (sub !== undefined && !TEMPLATE_SUBS.includes(sub)) {
     io.err(`sbx: unknown templates command '${sanitizeRemote(sub)}'\n${usage}`);
     return SBX_EXIT.usage;
   }
   if (sub !== undefined && TEMPLATE_ADMIN_SUBS.includes(sub) && extra.some((x) => !x.trim())) {
     io.err(`sbx: templates ${sub} takes no empty argument\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (sub === 'ls' && extra.length > 0) {
+    io.err(`sbx: templates ls takes no argument\n${usage}`);
     return SBX_EXIT.usage;
   }
   if (sub === 'create' && extra.length > 0) {
@@ -1311,6 +1359,14 @@ async function sbxMainWith(
     sizes[flag] = n * 2 ** 20;
   }
   const { 'max-push': maxPush, 'max-file': maxFile } = sizes;
+  // Bare `templates` and `credentials` list their subcommands, as bare `sbx` does, first pointing an
+  // old script or habit (bare, each once listed its own) at `templates ls` or `credentials ls`.
+  if ((command === 'templates' || command === 'credentials') && arg === undefined) {
+    io.err(
+      `sbx: ${command} needs a subcommand; to list the ${command}, use 'mocactl sbx ${command} ls'\n${usage}`,
+    );
+    return SBX_EXIT.usage;
+  }
   // `run` takes everything after the command (after `--`) as CMD; `put` exactly one PATH; rm, token,
   // env and egress at most one ID; every other command no argument at all.
   const argsOk =
@@ -1326,12 +1382,10 @@ async function sbxMainWith(
         (extra.length === 0 ||
           (['enroll', 'unenroll', 'grant', 'revoke'].includes(extra[0]!) && extra.length === 2))
       : command === 'credentials'
-        ? arg === undefined ||
-          (arg === 'presets'
-            ? extra.length === 0
-            : arg === 'list'
-              ? extra.length === 0
-              : ['add', 'delete'].includes(arg) && extra.length === 1)
+        ? // `ls` and `list` both list (`list` is the name scripts already use).
+          ['ls', 'list', 'presets'].includes(arg!)
+          ? extra.length === 0
+          : ['add', 'delete'].includes(arg!) && extra.length === 1
         : command === 'put'
           ? arg !== undefined && extra.length === 0
           : command === 'mode'
@@ -1398,7 +1452,7 @@ async function sbxMainWith(
     if (l === null) return SBX_EXIT.usage;
     upLifetime = l;
   }
-  // `mode MODE [ID]`: the mode is checked before anything else is looked at.
+  // `mode MODE [SANDBOX]`: the mode is checked before anything else is looked at.
   if (command === 'mode') {
     if (arg === undefined) {
       io.err(
@@ -1426,7 +1480,7 @@ async function sbxMainWith(
     proc = r.args;
     procId = r.sandbox;
   }
-  // `[ID]` as an argument: the one after the command, after `mode`'s MODE, or proc's.
+  // `[SANDBOX]` as an argument: the one after the command, after `mode`'s MODE, or proc's.
   const idArg =
     command === 'mode'
       ? extra[0]
@@ -1435,8 +1489,15 @@ async function sbxMainWith(
         : TAKES_ID_ARG.has(command)
           ? arg
           : undefined;
+  // A sandbox named by its name rather than its id (an argument or --sandbox, never the binding,
+  // which holds an id): looked up once the API is open. A name shaped like an id (`sbx-abc`) is
+  // taken as the id.
+  let byName: string | undefined;
   if (TAKES_SANDBOX_FLAG.has(command)) {
     id = idArg ?? values.sandbox;
+    if (id !== undefined && !SANDBOX_ID_RE.test(id) && SANDBOX_NAME_RE.test(id)) {
+      byName = id;
+    }
     if (id === undefined) {
       const bound = readBinding(root ?? deps.cwd ?? process.cwd());
       id = bound?.id;
@@ -1446,13 +1507,13 @@ async function sbxMainWith(
     if (!id && command !== 'doctor') {
       io.err(
         TAKES_ID_ARG.has(command) || command === 'mode' || command === 'proc'
-          ? `sbx: ${command} needs a sandbox id (or a .sbx/sandbox.json in this repository)`
-          : `sbx: ${command} needs --sandbox ID (or a .sbx/sandbox.json in this repository)`,
+          ? `sbx: ${command} needs a sandbox id or name (or a .sbx/sandbox.json in this repository)`
+          : `sbx: ${command} needs --sandbox SANDBOX (an id or name; or a .sbx/sandbox.json in this repository)`,
       );
       return SBX_EXIT.usage;
     }
-    if (id !== undefined && !SANDBOX_ID_RE.test(id)) {
-      io.err(`sbx: '${sanitizeRemote(id)}' is not a sandbox id (sbx-…)`);
+    if (id !== undefined && byName === undefined && !SANDBOX_ID_RE.test(id)) {
+      io.err(`sbx: '${sanitizeRemote(id)}' is not a sandbox id (sbx-…) or name`);
       return SBX_EXIT.usage;
     }
   }
@@ -1625,15 +1686,38 @@ async function sbxMainWith(
     },
     ...(deps.sleep ? { sleep: deps.sleep } : {}),
     ...(deps.now ? { now: deps.now } : {}),
+    ...(deps.random ? { random: deps.random } : {}),
   };
+  if (byName !== undefined) {
+    const found = await resolveSandboxName(ctx, byName);
+    if (typeof found === 'number') return found;
+    id = found;
+  }
+  // claude and codex pass an explicit sandbox on to the `sbx mcp` they start: as the id it resolved
+  // to, which codex's TOML can carry only because an id needs no escaping.
+  const sandboxFlag = values.sandbox !== undefined ? id : undefined;
 
   switch (command) {
-    case 'login':
-      return cmdLogin(
-        ctx,
-        values['control-plane-url'] !== undefined,
-        values['no-browser'] ? undefined : deps.loginHelpers,
-      );
+    case 'login': {
+      const raw = values['test-user'];
+      // A test-user login prints no device code, so it needs neither the clipboard nor the browser.
+      if (raw === undefined) {
+        return cmdLogin(
+          ctx,
+          values['control-plane-url'] !== undefined,
+          values['no-browser'] ? undefined : deps.loginHelpers,
+        );
+      }
+      // Validated before any network call, so a typo costs nothing and reports as usage, in the
+      // words `mocactl login --test-user` uses for the same mistake.
+      if (!/^[0-9]+$/.test(raw) || Number(raw) < 1) {
+        io.err(
+          `sbx: --test-user needs a whole number from 1 (got ${JSON.stringify(raw)})\n${usage}`,
+        );
+        return SBX_EXIT.usage;
+      }
+      return cmdLoginTestUser(ctx, Number(raw), env, values['control-plane-url'] !== undefined);
+    }
     case 'logout':
       return cmdLogout(ctx);
     case 'quota':
@@ -1696,7 +1780,9 @@ async function sbxMainWith(
         ...(deps.execFactory ? { factory: deps.execFactory } : {}),
       });
     case 'ls':
-      return cmdLs(ctx, values.all === true);
+      return cmdLs(ctx, values.all === true, {
+        includeDeleted: values['include-deleted'] === true,
+      });
     case 'get':
       return cmdGet(ctx, id!, deps.execFactory);
     case 'mode':
@@ -1742,7 +1828,15 @@ async function sbxMainWith(
       }
       return arg === 'delete' ? deleteCredential(ctx, extra[0]!) : listCredentials(ctx);
     case 'doctor':
-      return cmdDoctor(ctx, root, id, deps.execFactory, deps.claudeVersion, deps.agentop);
+      return cmdDoctor(
+        ctx,
+        root,
+        id,
+        deps.execFactory,
+        deps.claudeVersion,
+        deps.piVersion,
+        deps.agentop,
+      );
     case 'token':
       return cmdToken(ctx, id!, renewEvery);
     case 'egress':
@@ -1765,7 +1859,7 @@ async function sbxMainWith(
         ctx,
         positionals.slice(1),
         deps.claude ?? {},
-        values.sandbox,
+        sandboxFlag,
         values['control-plane-url'] !== undefined ? ctx.url : undefined,
         await repoRoot(cwd).then(cortexMode, () => false),
       );
@@ -1779,7 +1873,7 @@ async function sbxMainWith(
         ctx,
         positionals.slice(1),
         deps.codex ?? {},
-        values.sandbox,
+        sandboxFlag,
         values['control-plane-url'] !== undefined ? ctx.url : undefined,
       );
     case 'up':

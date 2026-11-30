@@ -17,11 +17,12 @@
     "@grpc/grpc-js": "^1.14.7"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
-    "redis": "^6.3.1",
+    "@types/node": "^22.20.7",
+    "redis": "^6.4.0",
     "tsx": "^4.23.15",
-    "typescript": "^5.5.0",
-    "vitest": "^2.0.0",
-    "yaml": "^2.5.0"
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2",
+    "yaml": "^2.9.1"
   }
 }

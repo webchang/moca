@@ -17,8 +17,9 @@ much `up` can take away:
 | **OpenCode**                | `up` writes `opencode.json`                                                         | Denied (`tools.<name>: false`)                                       |
 | **[Codex CLI](#codex-cli)** | `mocactl sbx codex`, per run — it reads no project config                           | Shell tool off; `unified_exec` cannot be disabled                    |
 | **[IBM Bob](#ibm-bob)**     | `up` writes `.bob/mcp.json` + `.bob/settings.json`                                  | **Not denied, and preferred** — name the sandbox tools in the prompt |
+| **Pi**                      | `up` writes `.pi/mcp.json` + `.pi/settings.json`                                    | Denied (`defaultTools` selects none), once the project is trusted    |
 
-Claude Code and OpenCode need nothing beyond `up`, so start them as you normally do:
+Claude Code, OpenCode and Pi need nothing beyond `up`, so start them as you normally do:
 
 ```bash
 claude
@@ -30,11 +31,19 @@ or
 opencode
 ```
 
+or
+
+```bash
+pi
+```
+
 Start it in the repository root, not a subdirectory. Claude Code asks once to approve the
 project's `sandbox` MCP server: choose **"Use this MCP server"** — the highlighted default
 declines and leaves the agent with no tools at all
 ([The first `claude` asks about the sandbox server](agent-configuration.md#the-first-claude-asks-about-the-sandbox-server)). If it asks whether you trust the
-folder, accept that too. Then ask for work as usual ("the tests fail, fix them"). The agent's tools are now `sandbox`'s
+folder, accept that too. Pi likewise asks whether to trust the project, and records the answer
+per folder (`~/.pi/agent/trust.json`), so a fresh clone or worktree — a new directory — asks its
+one question again. Then ask for work as usual ("the tests fail, fix them"). The agent's tools are now `sandbox`'s
 (`bash`, `read`, `write`, `edit`, `grep`, `find`, `ls` and `sandbox_info`); its local tools are
 denied.
 
@@ -53,7 +62,7 @@ session: `--strict-mcp-config` means Claude Code loads no MCP server but the san
 
 The launcher denies Claude Code's local tools itself, with `--disallowed-tools` and the same
 list `up` writes. That covers directories with no `.claude/settings.json` from `up`, such as
-`mocactl sbx claude --sandbox ID` outside a repository. `--strict-mcp-config` alone limits only
+`mocactl sbx claude --sandbox SANDBOX` outside a repository. `--strict-mcp-config` alone limits only
 the MCP servers, not the built-in tools. In a repository `up --cortex` set up, the launcher
 leaves the local tools to Cortex, as `up` does, and says so when it starts.
 
@@ -204,7 +213,7 @@ export BOB_API_KEY=...           # or let `bob chat` log you in interactively
 bob mcp list                     # expect: sandbox: mocactl sbx mcp | enabled | stdio | workspace
 
 # 4. run it, from the repository root, NAMING the sandbox tools (see below).
-#    Check `mocactl sbx templates` carries your language before asking for a build or test run.
+#    Check `mocactl sbx templates ls` carries your language before asking for a build or test run.
 bob chat
 #    then, in the session, something whose result you can check:
 #    "Using the sandbox bash and write tools, add a CHANGES.md at the top of /workspace
@@ -291,6 +300,6 @@ interactively and choose a trust level.`). Prefer choosing the level in `bob cha
 **Toolchains.** The sandbox templates carry the Pi toolchain — `bash`, `git`, Python 3, `ripgrep`,
 `curl` — and the VM reaches only the hosts on the egress allowlist, and none on a template without
 egress, so a toolchain the template lacks can be fetched only from an allowlisted host. Reading,
-grepping and editing work; compiling does not, for a language the template does not carry. Check `mocactl sbx templates` before asking Bob for a build or a test run, and expect it to report a
+grepping and editing work; compiling does not, for a language the template does not carry. Check `mocactl sbx templates ls` before asking Bob for a build or a test run, and expect it to report a
 missing compiler rather than produce one. (If it silently succeeds instead, check the tool names: it
 may have used your laptop's.)

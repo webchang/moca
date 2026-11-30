@@ -123,17 +123,59 @@ describe('main', () => {
     expect(o2.errs.join('\n')).not.toContain('mocactl credentials');
   });
 
-  it('prints the version for --version and -V, reading no config and no network', async () => {
+  it('prints only the version for --version and -V when no control plane is configured', async () => {
+    const env = { XDG_CONFIG_HOME: mkdtempSync(join(tmpdir(), 'mocactl-version-')) };
     for (const flag of ['--version', '-V']) {
       const o = io();
-      const build = vi.fn(fakeBuild);
-      expect(await main([flag], {}, o, { buildRuntime: build })).toBe(0);
+      const fetchImpl = vi.fn(() => Promise.reject(new Error('no network expected')));
+      expect(await main([flag], env, o, { fetchImpl: fetchImpl as typeof fetch })).toBe(0);
       // Under vitest (as under tsx) no build defined MOCACTL_VERSION: a source checkout names its
       // commit, and plain `dev` is left where git can't say (a source tarball).
-      expect(o.outs.join('')).toMatch(/^dev(-[0-9a-f]{8}(-dirty)?)?\n$/);
+      expect(o.outs.join('')).toMatch(/^CLI version: dev(-[0-9a-f]{8}(-dirty)?)?\n$/);
       expect(o.errs).toEqual([]);
-      expect(build).not.toHaveBeenCalled();
+      expect(fetchImpl).not.toHaveBeenCalled();
     }
+  });
+
+  it("adds each configured control plane's version and URL, or unreachable", async () => {
+    const env = {
+      XDG_CONFIG_HOME: mkdtempSync(join(tmpdir(), 'mocactl-version-')),
+      SH_CONTROL_PLANE_URL: 'http://cp.example.invalid',
+      MOCACTL_SBX_URL: 'http://sbx.example.invalid',
+    };
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url === 'http://cp.example.invalid/v1/discovery') {
+        return Response.json({ harnessUrl: null, sandboxTiers: null, version: 'v1.2.3' });
+      }
+      throw new TypeError('fetch failed');
+    });
+    const o = io();
+    expect(await main(['--version'], env, o, { fetchImpl: fetchImpl as typeof fetch })).toBe(0);
+    const lines = o.outs.join('').split('\n');
+    expect(lines[0]).toMatch(/^CLI version: dev(-[0-9a-f]{8}(-dirty)?)?$/);
+    expect(lines.slice(1)).toEqual([
+      'control plane:         v1.2.3 (http://cp.example.invalid)',
+      'sandbox control plane: unreachable (http://sbx.example.invalid)',
+      '',
+    ]);
+    expect(o.errs).toEqual([]);
+  });
+
+  it('says so when a control plane answers without a version', async () => {
+    const env = {
+      XDG_CONFIG_HOME: mkdtempSync(join(tmpdir(), 'mocactl-version-')),
+      MOCACTL_SBX_URL: 'http://sbx.example.invalid',
+    };
+    const fetchImpl = vi.fn(async () =>
+      Response.json({ profile: 'sandbox', execEndpoint: 'x:443' }),
+    );
+    const o = io();
+    expect(await main(['-V'], env, o, { fetchImpl: fetchImpl as typeof fetch })).toBe(0);
+    expect(o.outs.join('').split('\n').slice(1)).toEqual([
+      'sandbox control plane: version unknown (http://sbx.example.invalid)',
+      '',
+    ]);
   });
 
   it('lists --version in the usage', () => {
@@ -573,6 +615,101 @@ describe('spawn / subagents / get', () => {
       ref: 'main',
       tag: 'parent-1',
     });
+  });
+
+  it('approve / reject route the sessionId, --gate and --feedback through to cmdDecide', async () => {
+    const stub = vi.fn(async (..._a: unknown[]) => 0);
+    const mod = await import('../src/subagent.js');
+    const spy = vi.spyOn(mod, 'cmdDecide').mockImplementation(stub);
+    onTestFinished(() => spy.mockRestore());
+    expect(
+      await main(['approve', 'sess-1', '--gate', '0'], {}, io(), { buildRuntime: fakeBuild }),
+    ).toBe(0);
+    // Gate ids count from 0, so `--gate 0` must survive the parse.
+    expect(stub.mock.calls[0][2]).toMatchObject({
+      sessionId: 'sess-1',
+      action: 'approve',
+      gateId: 0,
+    });
+    expect(
+      await main(['reject', 'sess-1', '--feedback', 'use git log'], {}, io(), {
+        buildRuntime: fakeBuild,
+      }),
+    ).toBe(0);
+    expect(stub.mock.calls[1][2]).toMatchObject({
+      sessionId: 'sess-1',
+      action: 'reject',
+      feedback: 'use git log',
+    });
+    expect(stub.mock.calls[1][2]).not.toHaveProperty('gateId');
+  });
+
+  it('refuses a non-numeric --gate, a missing sessionId, and --gate outside approve/reject', async () => {
+    const mod = await import('../src/subagent.js');
+    const spy = vi.spyOn(mod, 'cmdDecide');
+    onTestFinished(() => spy.mockRestore());
+    const o = io();
+    expect(
+      await main(['approve', 'sess-1', '--gate', 'first'], {}, o, {
+        buildRuntime: fakeBuild,
+      }),
+    ).toBe(2);
+    expect(o.errs.join('\n')).toContain('--gate must be a whole gate number');
+    expect(await main(['approve'], {}, io(), { buildRuntime: fakeBuild })).toBe(2);
+    expect(await main(['approve', 'a', 'b'], {}, io(), { buildRuntime: fakeBuild })).toBe(2);
+    const o2 = io();
+    expect(await main(['get', 's', '--gate', '1'], {}, o2, { buildRuntime: fakeBuild })).toBe(2);
+    expect(o2.errs.join('\n')).toContain('--gate only applies to');
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('follow-up routes both positionals and --out through to cmdFollowUp', async () => {
+    const stub = vi.fn(async (..._a: unknown[]) => 0);
+    const mod = await import('../src/subagent.js');
+    const spy = vi.spyOn(mod, 'cmdFollowUp').mockImplementation(stub);
+    onTestFinished(() => spy.mockRestore());
+    expect(
+      await main(['follow-up', 'sess-1', 'and now this', '--out', '/tmp/x'], {}, io(), {
+        buildRuntime: fakeBuild,
+      }),
+    ).toBe(0);
+    expect(stub.mock.calls[0][2]).toMatchObject({
+      sessionId: 'sess-1',
+      prompt: 'and now this',
+      outDir: '/tmp/x',
+    });
+    // The prompt is the second positional, so a missing one is usage, not an empty follow-up.
+    expect(await main(['follow-up', 'sess-1'], {}, io(), { buildRuntime: fakeBuild })).toBe(2);
+    expect(await main(['follow-up', 'a', 'b', 'c'], {}, io(), { buildRuntime: fakeBuild })).toBe(2);
+    expect(stub).toHaveBeenCalledTimes(1);
+  });
+
+  it('--out applies to get and follow-up, and nothing else', async () => {
+    const o = io();
+    expect(await main(['subagents', '--out', '/tmp/x'], {}, o, { buildRuntime: fakeBuild })).toBe(
+      2,
+    );
+    expect(o.errs.join('\n')).toContain(
+      '--out only applies to `mocactl get` and `mocactl follow-up`',
+    );
+  });
+
+  it('--require-approval reaches cmdSpawn, and only on spawn', async () => {
+    const stub = vi.fn(async (..._a: unknown[]) => 0);
+    const mod = await import('../src/subagent.js');
+    const spy = vi.spyOn(mod, 'cmdSpawn').mockImplementation(stub);
+    onTestFinished(() => spy.mockRestore());
+    expect(
+      await main(['spawn', 'p', '--kind', 'prompt', '--require-approval'], {}, io(), {
+        buildRuntime: fakeBuild,
+      }),
+    ).toBe(0);
+    expect(stub.mock.calls[0][2]).toMatchObject({ requireApproval: true });
+    const o = io();
+    expect(await main(['run', 'p', '--require-approval'], {}, o, { buildRuntime: fakeBuild })).toBe(
+      2,
+    );
+    expect(o.errs.join('\n')).toContain('--require-approval only applies to');
   });
 
   it('spawn refuses an invalid --kind at the CLI level (never reaches cmdSpawn)', async () => {
