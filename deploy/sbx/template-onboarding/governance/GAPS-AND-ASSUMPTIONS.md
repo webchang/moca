@@ -10,7 +10,7 @@ under. Each entry has an id so the spec, the code and the validation can cite it
 Sources: the inventory [`INVENTORY-2026-11-02.md`](INVENTORY-2026-11-02.md) (Moca at sbx-template 22e19036), the
 2026-10-31 and 2026-11-01/02 KVM-host runs, image-factory's records, and the user's decisions below.
 
-**Since the syncs with upstream main (2026-11-16 to 2026-11-23, now upstream de6c9b54, Moca v0.11.0 plus #953-#990: API 1.37.0, harness API 1.8.0):** the code on this branch is
+**Since the syncs with upstream main (2026-11-16 to 2026-11-30, now upstream e2f30cdc, Moca v0.11.0 plus #953-#1063: API 1.38.0, harness API 1.9.0; #1054 makes a VM cgroup's memory.max the guest plus 32 MiB):** the code on this branch is
 upstream's reviewed version of this work, including the pinned-session retire guard and G29's reuse only while a
 host holds the snapshot, which landed upstream. The fork-only parts are deploy tooling and docs:
 `install-host.sh --uninstall-shared`, `mint-login.sh`, and setup.sh's `SBX_GATE_RECORD_SCHEMA` key. Where an entry
