@@ -179,6 +179,14 @@
 #                           SBX_MODES_ALLOWED names a lease mode, that plus SBX_IDLE_CEILING_S too
 #   SBX_API_CA_FILE         optional; a PEM CA the janitor trusts for the API Route, when that Route's
 #                           certificate (the router's default, say) is not publicly trusted
+#   SBX_CP_MEMORY_MI        optional; the control plane's memory limit in MiB, 512-16384 (unset: the base's
+#                           512Mi, request 256Mi). Set, its request becomes half the limit, and Node's heap
+#                           ceiling (NODE_OPTIONS --max-old-space-size) SBX_CP_HEAP_MI. Without a ceiling
+#                           V8 keeps its own default, and a burst of concurrent creates ran it out of heap
+#                           at about half the 512Mi limit. The pod template changes, so the apply rolls
+#                           the control plane (a quiet window: it is one replica, Recreate)
+#   SBX_CP_HEAP_MI          optional, with SBX_CP_MEMORY_MI only; default three quarters of it, at least 256
+#                           and under the limit (the rest is Node's own memory outside the heap)
 #
 # The installer token (SH_INSTALLER_TOKEN, in moca-mu1): generated once and kept, like the janitor's.
 # A static operator bearer for the members API -- GET/PUT/DELETE /v1/subjects and its roles routes,
@@ -270,6 +278,15 @@ validate() {
   # API's own validation; refusing anything else here names the typo before a pend does.
   [[ -z "${SBX_STORAGE_CLASS:-}" || "$SBX_STORAGE_CLASS" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] ||
     die "SBX_STORAGE_CLASS must be a storage class name (lower-case alphanumerics, '-' and '.'), got '$SBX_STORAGE_CLASS'"
+  if [[ -n "${SBX_CP_MEMORY_MI:-}" ]]; then
+    [[ "$SBX_CP_MEMORY_MI" =~ ^[1-9][0-9]{2,4}$ ]] && ((SBX_CP_MEMORY_MI >= 512 && SBX_CP_MEMORY_MI <= 16384)) ||
+      die "SBX_CP_MEMORY_MI must be the control plane's memory limit in MiB, 512-16384, got '$SBX_CP_MEMORY_MI'"
+    : "${SBX_CP_HEAP_MI:=$((SBX_CP_MEMORY_MI * 3 / 4))}"
+    [[ "$SBX_CP_HEAP_MI" =~ ^[1-9][0-9]{2,4}$ ]] && ((SBX_CP_HEAP_MI >= 256 && SBX_CP_HEAP_MI < SBX_CP_MEMORY_MI)) ||
+      die "SBX_CP_HEAP_MI must be at least 256 and under SBX_CP_MEMORY_MI ($SBX_CP_MEMORY_MI), got '$SBX_CP_HEAP_MI'"
+  else
+    [[ -z "${SBX_CP_HEAP_MI:-}" ]] || die 'SBX_CP_HEAP_MI needs SBX_CP_MEMORY_MI (the limit it must stay under)'
+  fi
   [[ -n "${SBX_WORKERS:-}" ]] || die 'SBX_WORKERS is required: the template worker ids, space-separated'
   local seen=' ' w
   for w in $SBX_WORKERS; do
@@ -1488,6 +1505,15 @@ write_overlay() {
     # has no annotations map; p4-relay gives the relay's one, so there this adds a key.
     printf '  - target: { kind: Deployment, name: moca-control-plane }\n    patch: |-\n'
     printf '      - { op: add, path: /spec/template/metadata/annotations, value: { sbx.moca.dev/settings-hash: "%s" } }\n' "$SETTINGS_HASH"
+    # SBX_CP_MEMORY_MI: the limit, the request and the heap ceiling together, as a strategic merge
+    # (containers and env merge by name). Unset, nothing is emitted and the base's values render.
+    if [[ -n "${SBX_CP_MEMORY_MI:-}" ]]; then
+      printf '  - target: { kind: Deployment, name: moca-control-plane }\n    patch: |-\n'
+      printf '      apiVersion: apps/v1\n      kind: Deployment\n      metadata: { name: moca-control-plane }\n'
+      printf '      spec:\n        template:\n          spec:\n            containers:\n              - name: control-plane\n'
+      printf '                resources: { requests: { memory: %sMi }, limits: { memory: %sMi } }\n' "$((SBX_CP_MEMORY_MI / 2))" "$SBX_CP_MEMORY_MI"
+      printf '                env:\n                  - { name: NODE_OPTIONS, value: "--max-old-space-size=%s" }\n' "$SBX_CP_HEAP_MI"
+    fi
     printf '  - target: { kind: Deployment, name: sandbox-relay }\n    patch: |-\n'
     printf '      - { op: add, path: /spec/template/metadata/annotations/sbx.moca.dev~1settings-hash, value: "%s" }\n' "$RELAY_HASH"
     # SBX_STORAGE_CLASS: one storageClassName on every claim this run renders, for a cluster with
