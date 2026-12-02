@@ -27,6 +27,12 @@ advice in the deploy README and not tested. If `SH_WORKERS` were unset, W would 
 | Each sandbox              | 10m / 64Mi       | memory 512Mi               |
 | ghostunnel (OpenShift)    | 10m / 32Mi       | memory 64Mi                |
 
+The control plane's 512Mi carries no `--max-old-space-size`, so its heap ceiling is V8's default, about 259 MiB in that
+container. A burst of concurrent sandbox creates has exhausted it and crashed the pod (rossoctl/moca#1094). An SBX
+deployment raises both with `SBX_CP_MEMORY_MI` (and `SBX_CP_HEAP_MI`) in `deploy/sbx/setup.sh`
+([Install the sandbox service](../sandbox-service/install.md)); other overlays set the limit and `NODE_OPTIONS`
+together in a patch.
+
 ## Adding capacity
 
 - **More concurrent turns:** add supervisor pods (`replicas` in an overlay). Workers share only Redis. The Service

@@ -13,7 +13,8 @@ Sources: the inventory [`INVENTORY-2026-11-02.md`](INVENTORY-2026-11-02.md) (Moc
 **Since the syncs with upstream main (2026-11-16 to 2026-11-30, now upstream e2f30cdc, Moca v0.11.0 plus #953-#1063: API 1.38.0, harness API 1.9.0; #1054 makes a VM cgroup's memory.max the guest plus 32 MiB):** the code on this branch is
 upstream's reviewed version of this work, including the pinned-session retire guard and G29's reuse only while a
 host holds the snapshot, which landed upstream. The fork-only parts are deploy tooling and docs:
-`install-host.sh --uninstall-shared`, `mint-login.sh`, and setup.sh's `SBX_GATE_RECORD_SCHEMA` key. Where an entry
+`install-host.sh --uninstall-shared`, `mint-login.sh`, setup.sh's `SBX_GATE_RECORD_SCHEMA` key, and its
+`SBX_CP_MEMORY_MI` / `SBX_CP_HEAP_MI` (the control plane's memory limit and Node heap ceiling; rossoctl/moca#1094). Where an entry
 below describes the fork's earlier code, upstream's behaviour now holds. Two differences matter here: a build an
 admin rejects is stopped, never removed (upstream's rule; PV6's "the host's removal" is a retired build's only);
 and upstream's general gate record schema defaults to `moca-gate-record/1` (`SH_GATE_RECORD_SCHEMA`), which
