@@ -647,6 +647,7 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 		id:            req.ID,
 		key:           req.Key,
 		cmd:           cmd,
+		console:       jailerOut,
 		jailRoot:      jailRoot,
 		cgroups:       l.cgroups,
 		cgroupRel:     cgroupRel,
@@ -812,6 +813,13 @@ func fcJailOccupied(path string) bool {
 // listener fails at once, so this only paces the wait on a VMM that is still exiting.
 const heldJailPoll = 50 * time.Millisecond
 
+// heldJailNow and heldJailSleep are WaitForHeldJails's clock. Variables so a test can run the
+// wait on a fake one.
+var (
+	heldJailNow   = time.Now
+	heldJailSleep = time.Sleep
+)
+
 // jailHolder is implemented by launchers whose VM ids own a host path a VMM left by an earlier
 // worker can still be holding. Only the Firecracker arm: its jail's API socket is what
 // Restore's collision guard (fcJailOccupied) refuses.
@@ -857,7 +865,7 @@ func WaitForHeldJails(lc Launcher, timeout time.Duration) []string {
 	if !ok {
 		return nil
 	}
-	start := time.Now()
+	start := heldJailNow()
 	deadline := start.Add(timeout)
 	var first []string
 	for {
@@ -865,15 +873,15 @@ func WaitForHeldJails(lc Launcher, timeout time.Duration) []string {
 		if first == nil && len(held) > 0 {
 			first = held
 		}
-		if len(held) == 0 || !time.Now().Before(deadline) {
+		if len(held) == 0 || !heldJailNow().Before(deadline) {
 			// Only a wait that actually waited is logged, so a future occurrence shows in the journal.
 			if first != nil {
 				log.Printf("vmpool: waited %s for VM id(s) %v to release their API sockets; still held: %v",
-					time.Since(start).Round(time.Millisecond), first, held)
+					heldJailNow().Sub(start).Round(time.Millisecond), first, held)
 			}
 			return held
 		}
-		time.Sleep(heldJailPoll)
+		heldJailSleep(heldJailPoll)
 	}
 }
 
@@ -954,6 +962,10 @@ var socketSleep = func(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// socketNow is waitForUnixSocket's clock. A variable so a test can run the overall timeout
+// on a fake clock that its socketSleep advances.
+var socketNow = time.Now
+
 // waitForUnixSocket returns once something ANSWERS at path, or on timeout/cancellation.
 // File existence alone is not enough: Firecracker creates the socket file before it is
 // actually accept()ing on it.
@@ -983,7 +995,7 @@ func waitForUnixSocket(ctx context.Context, path string, timeout time.Duration) 
 // jailer_setup and fc_bind accurate to different quanta and their sum no longer sockwait. observe
 // is nil on the production path, which leaves this exactly the old loop.
 func waitForUnixSocketObserved(ctx context.Context, path string, timeout time.Duration, observe func()) error {
-	deadline := time.Now().Add(timeout)
+	deadline := socketNow().Add(timeout)
 	wait := socketPollMin
 	for {
 		if observe != nil {
@@ -992,7 +1004,7 @@ func waitForUnixSocketObserved(ctx context.Context, path string, timeout time.Du
 		if socketProbe(path) {
 			return nil
 		}
-		if time.Now().After(deadline) {
+		if socketNow().After(deadline) {
 			return fmt.Errorf("timed out after %s waiting for %s", timeout, path)
 		}
 		if err := socketSleep(ctx, wait); err != nil {
@@ -1015,6 +1027,12 @@ type firecrackerVM struct {
 
 	cmd      *exec.Cmd // the jailer process; execve's into FirecrackerBin, same pid
 	jailRoot string
+	// console is cmd's stdout and stderr: the guest's serial port, Firecracker's log and
+	// the jailer's own errors, last jailerOutputTail bytes only. The restore reads it for
+	// its error message; it is kept here for the VM's life because a guest that dies
+	// later prints there too (consoleTailer, console.go). Its own mutex guards it, so the
+	// VMM's copying goroutines and a reader need no lock of this struct's.
+	console *tailBuffer
 	// cgroups is the pool cgroupRel came from, and where Destroy returns it. Nil means there is
 	// nothing pooled: either no ParentCgroup, or a VM built outside the launcher.
 	cgroups *cgroupPool
@@ -1136,6 +1154,27 @@ func (v *firecrackerVM) CgroupCPU() (user, sys time.Duration, ok bool) {
 		return 0, 0, false
 	}
 	return readCgroupCPU(v.cgroups.abs(v.cgroupRel))
+}
+
+// VMMPrivateDirtyKB implements vmmMemReporter (vmmmem.go): the private dirty pages of
+// the jailer process, which execve'd into Firecracker under the same pid, so this is the
+// VM's own host memory and not a parent's. cmd is set once when the VM is built and never
+// reassigned, so no lock. Not measured after the VMM is killed -- the read fails.
+// ConsoleTail implements consoleTailer (console.go): what the guest, Firecracker and the
+// jailer have printed, last jailerOutputTail bytes, on one line. A VM built outside the
+// launcher has no buffer and reports nothing.
+func (v *firecrackerVM) ConsoleTail() string {
+	if v.console == nil {
+		return ""
+	}
+	return v.console.String()
+}
+
+func (v *firecrackerVM) VMMPrivateDirtyKB() (int64, bool) {
+	if v.cmd == nil || v.cmd.Process == nil {
+		return 0, false
+	}
+	return readPrivateDirtyKB(v.cmd.Process.Pid)
 }
 
 // ID is the per-VM id that names the jail and the cgroup (read by vmID for the exec audit line).

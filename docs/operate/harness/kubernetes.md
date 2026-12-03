@@ -739,6 +739,34 @@ PVC with it. The `nonroot-v2` grants are cluster objects:
 The commands here are written for Kind (`--context kind-moca`, as `setup.sh` and `smoke.sh` always
 pin it). On OpenShift, drop `--context kind-moca`.
 
+**`StatefulSet redis ... runs ..., not Valkey`.** The base runs Valkey 9, which cannot read the RDB
+format 12 that Redis 7.4 writes. A namespace installed when the base still ran Redis would
+crash-loop `redis-0`, so `setup.sh` refuses before applying anything. Either keep Redis, by setting
+`SH_REDIS_IMAGE` to the running image pinned by digest on every run, or start Redis empty on
+Valkey. Starting empty loses every session and login:
+
+```bash
+# To keep it: the repository from the StatefulSet, the digest from the pod (imageID is a bare
+# sha256:... on some runtimes), joined as SH_REDIS_IMAGE=<repository>@sha256:<digest>.
+kubectl -n <ns> get statefulset redis -o jsonpath='{.spec.template.spec.containers[0].image}'
+kubectl -n <ns> get pod redis-0 -o jsonpath='{.status.containerStatuses[0].imageID}'
+# Or start empty:
+kubectl -n <ns> delete statefulset redis && kubectl -n <ns> delete pvc data-redis-0
+```
+
+The refusal prints the value to set; when the StatefulSet's image is already digest-pinned, it is
+that image.
+
+A relay running while Redis comes back empty writes the records of the sandboxes attached to it
+again within 30 seconds, so `sh:sandbox:records` fills back up without a restart. A relay image older
+than that refresh (#1105) does not: run `kubectl -n <ns> rollout restart deploy/sandbox-relay` after
+Redis is back.
+
+**`PVC data-redis-0 ... has no StatefulSet redis`.** The StatefulSet was deleted without its claim,
+for example by following only the first half of "start empty" above. The new pod would adopt the
+claim, and nothing records which image wrote it. Set `SH_REDIS_IMAGE` to that image; the refusal
+names the base's own Valkey, for a claim Valkey wrote. Or delete the claim to start empty.
+
 **Kind on macOS with Podman.** Both workarounds were needed on the Task 16 run (macOS arm64, Podman
 5.7.1 behind the `docker` CLI). Neither is expected on Linux with Docker.
 
@@ -1293,6 +1321,33 @@ Three things this does **not** give you, all dev/test-only by design:
   this sandbox sees an empty tree. `login`, `create`, `run`, `ls` and `rm` are unaffected. Only
   reproduced with one worker serving many sandboxes, which is what this component installs.
 
+### 12.7 The file credential store, opt-in (`SH_CREDENTIAL_STORE=file`)
+
+By default the control plane keeps each subject's credentials in a Kubernetes Secret of its own
+(`sh-cred-<hash>`). On a tenant namespace that has costs:
+
+- **A `secrets` ResourceQuota caps the users.** Every subject that has ever stored a credential
+  holds a Secret, and the namespace's other Secrets count too. On a namespace with `secrets: 50`, a
+  50-user test-user run fails at about the 25th user with `503 credential_unavailable` (#854,
+  #1098).
+- **Every read and write forks `kubectl`.** That is about 250 ms on its own and 2–3 s each under 10
+  concurrent requests on the control plane's 0.5-CPU limit.
+
+`SH_CREDENTIAL_STORE=file` keeps each subject's credentials as one file on a 1 GiB RWO PVC
+(`moca-credentials`) instead, under the same envelope encryption (`overlays/ocp-single/file-credentials`).
+The control plane rolls with `Recreate`, since an RWO volume cannot attach to a surge pod. The
+setting is sticky; `SH_CREDENTIAL_STORE=kubernetes` (or empty) switches back. It applies to the
+harness and combined profiles; `--profile sandbox` issues no credentials and has no store, so the
+pair is refused (§12.6).
+
+```bash
+SH_CREDENTIAL_STORE=file ... bash deploy/k8s/setup.sh --target ocp-single
+```
+
+**A switch does not move stored credentials**, and `setup.sh` warns when one happens. Users store
+them again with `mocactl credentials`. The other store is left in place, its Secrets or its PVC,
+so switching back finds what was there.
+
 ## 13. Test users, for unattended multi-user testing (`SH_TEST_USERS`)
 
 > **Preview.** Test-user logins are implemented but not yet declared Stable; interfaces and limits
@@ -1399,6 +1454,47 @@ connection count.
 Tested on OpenShift 4.x (IBM Cloud ROKS, `--target ocp-single`, edit-only namespace rights),
 2026-10-26: N=10 passed in both CLI and `--api` modes, with ten distinct `test:N` subjects and ten
 credential names in the audit stream.
+
+### 13.5 The performance baseline (#854)
+
+The same run is the baseline: every step is timed, and the report ends with the per-step and
+per-user percentiles.
+
+```bash
+export MOCA_TEST_USER_SECRET=<the secret>
+./deploy/k8s/test-users.py --users 50 --jobs 10 --api --control-plane-url http://127.0.0.1:8090 \
+  --json > "$LOG_DIR/baseline-50.json"
+```
+
+```
+baseline: 50 users, jobs=10, mode=api, wall 13.4s, 3.72 users/s
+  step              n      min      p50      p95      max  (ms)
+  login            50      103      696     7803     7805
+  me               50        2      342     1431     1891
+  …
+```
+
+With `--json` the document is the **only** thing on stdout, so the redirect above keeps a file
+`jq` can read; the human report goes to stderr, where a terminal still shows it. The document
+gains `baseline` (the block above, plus `mode`, `users`, `jobs`, `wall_ms`, `users_per_s`), and
+`ms` on every claim.
+
+Reading it:
+
+- **`jobs` is part of the measurement.** At `--jobs 10` the per-step figures are latencies under
+  tenfold contention; only `wall_ms` and `users_per_s` are a throughput. Compare a baseline only
+  against one taken with the same `mode`, `users` and `jobs` — which is why the document carries
+  all three.
+- **Percentiles are nearest-rank**, so each figure is a step that actually ran, not a blend of two.
+- **A failed step is counted like any other** — a timeout is usually why the run failed, and
+  dropping it would hide that. So compare only runs whose `pass` is `true`.
+- `--jobs` above 1 needs a control plane that can take the concurrency; the per-step `n` falling
+  below `users` means some users never got that far, and the `FAIL user N` lines say why.
+- `--api` is the mode to baseline the control plane in: `--cli` measures a `mocactl` process
+  start per step as well, which on 50 users dominates the figures it is not about.
+
+`--self-check` checks the percentile and summary arithmetic and exits; it needs no cluster and no
+secret.
 
 ## 14. Async fan-out, opt-in (`SH_ASYNC_DRAIN`)
 

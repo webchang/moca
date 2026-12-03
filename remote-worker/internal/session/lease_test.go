@@ -47,6 +47,7 @@ func (r *leaseRunner) LeaseControl(
 	r.lmu.Lock()
 	r.calls = append(r.calls, leaseCall{key: key, op: op, mode: mode, epoch: epoch})
 	r.lmu.Unlock()
+	session.Changed()
 	if r.release != nil && op != pb.LeaseOp_LEASE_OP_STATUS {
 		<-r.release
 	}
@@ -58,8 +59,9 @@ func (r *leaseRunner) LeaseControl(
 
 func (r *leaseRunner) LeaseKeepalive(key string) {
 	r.lmu.Lock()
-	defer r.lmu.Unlock()
 	r.keepalives = append(r.keepalives, key)
+	r.lmu.Unlock()
+	session.Changed()
 }
 
 func (r *leaseRunner) callCount() int {
@@ -508,17 +510,17 @@ func TestSpecCarriesLeaseFields(t *testing.T) {
 
 			st.exec(&pb.Exec{
 				ReqId: 1, Command: "true", WorkspaceKey: "leaf-a",
-				Mode: tc.mode, ModeEpoch: 7, IdleTimeoutS: 120, Keepalive: true,
+				Mode: tc.mode, ModeEpoch: 7, IdleTimeoutS: 120, Keepalive: true, CacheDropAfterS: 90,
 			})
 			waitFor(t, "terminal frame", func() bool { return terminalFor(st.sent(), 1) != nil })
 			if r.count() != 1 {
 				t.Fatalf("runner ran %d times, want 1", r.count())
 			}
 			got := r.specs[0]
-			if got.Mode != tc.want || got.ModeEpoch != 7 || got.IdleTimeoutS != 120 || !got.Keepalive {
-				t.Errorf("Spec lease fields = {Mode:%q ModeEpoch:%d IdleTimeoutS:%d Keepalive:%v}, "+
-					"want {Mode:%q ModeEpoch:7 IdleTimeoutS:120 Keepalive:true}",
-					got.Mode, got.ModeEpoch, got.IdleTimeoutS, got.Keepalive, tc.want)
+			if got.Mode != tc.want || got.ModeEpoch != 7 || got.IdleTimeoutS != 120 || !got.Keepalive || got.CacheDropAfterS != 90 {
+				t.Errorf("Spec lease fields = {Mode:%q ModeEpoch:%d IdleTimeoutS:%d Keepalive:%v CacheDropAfterS:%d}, "+
+					"want {Mode:%q ModeEpoch:7 IdleTimeoutS:120 Keepalive:true CacheDropAfterS:90}",
+					got.Mode, got.ModeEpoch, got.IdleTimeoutS, got.Keepalive, got.CacheDropAfterS, tc.want)
 			}
 		})
 	}
@@ -594,6 +596,7 @@ func (r *leaseEventRunner) Run(_ context.Context, _ wexec.Spec, sink wexec.Sink)
 	r.mu.Lock()
 	r.ok, r.err = ok, err
 	r.mu.Unlock()
+	session.Changed()
 	return 0, nil
 }
 
@@ -649,6 +652,7 @@ func (r *abortedLeaseRunner) Run(ctx context.Context, _ wexec.Spec, sink wexec.S
 	r.mu.Lock()
 	r.called, r.leaseErr = true, err
 	r.mu.Unlock()
+	session.Changed()
 	return -1, wexec.ErrAborted
 }
 
@@ -740,7 +744,7 @@ func TestReqIDReusedAcrossLeaseFieldsRunsFresh(t *testing.T) {
 			}
 			st.exec(exec(tc.first))
 			waitFor(t, "first terminal", func() bool { return terminalFor(st.sent(), 61) != nil })
-			settle() // the reused id must reach the cache, not the in-flight slot
+			settle(t, s) // the reused id must reach the cache, not the in-flight slot
 
 			st.exec(exec(tc.second))
 			waitFor(t, "a second run or a cached replay", func() bool {
@@ -760,10 +764,10 @@ func TestReqIDReusedAcrossLeaseFieldsRunsFresh(t *testing.T) {
 	}
 }
 
-// The other side of the fingerprint's scope: a retry that differs only in idle_timeout_s or
-// keepalive -- as one sent under a re-minted token can, after a lowered idle ceiling -- is the
-// same Exec, answered from the cache rather than run a second time.
-func TestRetryDifferingInIdleOrKeepaliveIsAnsweredFromCache(t *testing.T) {
+// The other side of the fingerprint's scope: a retry that differs only in idle_timeout_s,
+// keepalive or cache_drop_after_s -- as one sent under a re-minted token can, after a lowered
+// ceiling -- is the same Exec, answered from the cache rather than run a second time.
+func TestRetryDifferingInIdleKeepaliveOrCacheDropIsAnsweredFromCache(t *testing.T) {
 	lease := pb.SandboxMode_SANDBOX_MODE_LEASE
 	for _, tc := range []struct {
 		name   string
@@ -771,6 +775,7 @@ func TestRetryDifferingInIdleOrKeepaliveIsAnsweredFromCache(t *testing.T) {
 	}{
 		{"idle_timeout_s", &pb.Exec{IdleTimeoutS: 600}},
 		{"keepalive", &pb.Exec{IdleTimeoutS: 1800, Keepalive: true}},
+		{"cache_drop_after_s", &pb.Exec{IdleTimeoutS: 1800, CacheDropAfterS: 600}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newFakeStream()
@@ -786,7 +791,7 @@ func TestRetryDifferingInIdleOrKeepaliveIsAnsweredFromCache(t *testing.T) {
 			}
 			st.exec(exec(&pb.Exec{IdleTimeoutS: 1800}))
 			waitFor(t, "first terminal", func() bool { return terminalFor(st.sent(), 62) != nil })
-			settle() // the retry must reach the cache, not the in-flight slot
+			settle(t, s) // the retry must reach the cache, not the in-flight slot
 
 			st.exec(exec(tc.second))
 			waitFor(t, "the cached replay", func() bool {

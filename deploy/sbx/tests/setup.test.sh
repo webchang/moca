@@ -155,6 +155,9 @@ base_env() {
   export SBX_API_HOST=sbx-api.apps.example.invalid SBX_GITHUB_CLIENT_ID=Iv1.example
   export SBX_ALLOWED_SUBJECTS='github:1,github:2' SBX_ADMIN_SUBJECTS='github:1'
   export SBX_TEMPLATES_FILE="$TMP/templates.json" SBX_WORKSPACE_FS_GIB=200
+  # The relay's control listener is on by default (#879). The golden renders predate it and stay
+  # its off form; test 19 covers the default.
+  export SBX_RELEASE_CONTROL=0
   unset SBX_CLIENTS
 }
 run_setup() { (base_env; "$@"; bash "$SETUP") >"$TMP/out" 2>&1; }
@@ -255,9 +258,14 @@ refusals=(
   'export SBX_LEASE_CACHE_DROP_S=1.5 => SBX_LEASE_CACHE_DROP_S must be'
   'export SBX_LEASE_CACHE_DROP_S=030 => SBX_LEASE_CACHE_DROP_S must be'
   'export SBX_LEASE_CACHE_DROP_S=86401 => SBX_LEASE_CACHE_DROP_S must be a whole number of seconds, 0 \(off\) to 86400'
-  'export SBX_MODES_ALLOWED=per-exec,lease SBX_IDLE_CEILING_S=3600 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed the token lifetime plus the 30 s leeway plus SBX_IDLE_CEILING_S \(4530 s\) when a lease mode is allowed'
+  'export SBX_LEASE_CACHE_DROP_CEILING_S=29 => SBX_LEASE_CACHE_DROP_CEILING_S must be a whole number of seconds, 30-86400'
+  'export SBX_LEASE_CACHE_DROP_CEILING_S=0 => SBX_LEASE_CACHE_DROP_CEILING_S must be'
+  'export SBX_LEASE_CACHE_DROP_CEILING_S=060 => SBX_LEASE_CACHE_DROP_CEILING_S must be'
+  'export SBX_LEASE_CACHE_DROP_CEILING_S=30m => SBX_LEASE_CACHE_DROP_CEILING_S must be'
+  'export SBX_LEASE_CACHE_DROP_CEILING_S=86401 => SBX_LEASE_CACHE_DROP_CEILING_S must be a whole number of seconds, 30-86400'
+  'export SBX_MODES_ALLOWED=per-exec,lease SBX_IDLE_CEILING_S=3600 SBX_JANITOR_WAIT_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed the token lifetime plus the 30 s leeway plus SBX_IDLE_CEILING_S \(4530 s\) when a lease mode is allowed'
   'export SBX_MODES_ALLOWED=lease+processes SBX_IDLE_CEILING_S=2700 SBX_JANITOR_WAIT_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed .* \(3630 s\)'
-  'export SBX_MODES_ALLOWED=per-exec,lease SBX_TOKEN_TTL_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3900 s\) must exceed .* \(5430 s\)'
+  'export SBX_TOKEN_TTL_MINUTES=60 SBX_JANITOR_WAIT_MINUTES=61 => SBX_JANITOR_WAIT_MINUTES \(3660 s\) must exceed .* \(5430 s\)'
   'export SBX_WORKSPACE_IMAGE_MB=-1 => SBX_WORKSPACE_IMAGE_MB must be a positive whole number'
   "export SBX_WORKSPACE_IMAGE_MB=2049 => SBX_WORKSPACE_IMAGE_MB \\(2049\\) is larger than the snapshot's 2048 MiB workspace drive .*#907"
   'export SBX_MAX_TOTAL=999999999 SBX_WORKSPACE_IMAGE_MB=999999999 SBX_WORKSPACE_FS_GIB=999999999 => SBX_MAX_TOTAL must be'
@@ -394,8 +402,9 @@ fi
 [[ "$(cm sbx-settings SH_SANDBOX_MAX_LIFETIME_SECONDS)" == 2592000 ]] || fail 'maximum lifetime (30 d)'
 [[ "$(cm sbx-settings SH_SANDBOX_MAX_PER_SUBJECT)" == 3 && "$(cm sbx-settings SH_SANDBOX_MAX_TOTAL)" == 40 ]] || fail 'quotas'
 [[ "$(cm sbx-settings SH_SANDBOX_MAX_INFLIGHT)" == 2 ]] || fail 'in-flight cap'
-[[ "$(cm sbx-settings SH_SANDBOX_MODES_ALLOWED)" == per-exec ]] || fail 'lease is not off by default (SH_SANDBOX_MODES_ALLOWED)'
+[[ "$(cm sbx-settings SH_SANDBOX_MODES_ALLOWED)" == per-exec,lease ]] || fail 'level 1 only is not allowed by default (SH_SANDBOX_MODES_ALLOWED, #844)'
 [[ "$(cm sbx-settings SH_SANDBOX_IDLE_CEILING_S)" == 1800 ]] || fail 'idle ceiling default (1800 s)'
+[[ "$(cm sbx-settings SH_SANDBOX_CACHE_DROP_CEILING_S)" == 1800 ]] || fail 'cache drop ceiling default (1800 s)'
 [[ "$(cm sbx-settings SH_SANDBOX_TOKEN_TTL_SECONDS)" == 900 ]] || fail 'token TTL default (15 min)'
 [[ "$(cm sbx-settings SH_SANDBOX_RETENTION_SECONDS)" == 1209600 ]] || fail 'retention default (14 d)'
 [[ "$(cm sbx-settings SH_SANDBOX_TOKEN_ISSUER)" == sbx-control-plane ]] || fail 'issuer'
@@ -434,6 +443,7 @@ grep -qx 'SH_WORKSPACE_IDLE=768h' "$W/worker.env" || fail 'worker bundle idle is
 grep -qx 'SH_WORKSPACE_IMAGE_MB=2048' "$W/worker.env" || fail 'worker bundle image size'
 grep -qx 'SH_LEASE_IDLE_CEILING_S=1800' "$W/worker.env" || fail 'worker bundle idle ceiling is not the default 1800'
 grep -qx 'SH_LEASE_CACHE_DROP_S=30' "$W/worker.env" || fail 'worker bundle cache drop is not the default 30'
+grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=1800' "$W/worker.env" || fail 'worker bundle cache drop ceiling is not the default 1800'
 [[ -f "$W/relay-ca.crt" ]] || fail 'self-signed attach certificate not shipped in the worker bundle'
 [[ "$(stat -c %a "$W/worker.env" 2>/dev/null || stat -f %Lp "$W/worker.env")" == 600 ]] || fail 'worker.env is not 0600'
 pass 'writes 0600 worker bundles in the P6.2 format, with the idle derived from the lifetime and the image size'
@@ -830,7 +840,7 @@ grep -A4 -- '- name: SH_SANDBOX_MODES_ALLOWED$' "$TMP/render.yaml" | grep -q 'na
 grep -A4 -- '- name: SH_SANDBOX_IDLE_CEILING_S$' "$TMP/render.yaml" | grep -q 'name: sbx-settings' ||
   fail 'the control plane does not read SH_SANDBOX_IDLE_CEILING_S from sbx-settings'
 run_setup true || fail 'the run back to the defaults failed'
-[[ "$(cm sbx-settings SH_SANDBOX_MODES_ALLOWED)" == per-exec ]] || fail 'the run back to the defaults left lease on'
+[[ "$(cm sbx-settings SH_SANDBOX_MODES_ALLOWED)" == per-exec,lease ]] || fail 'the run back to the defaults did not return to level 1 only (per-exec,lease)'
 grep -qx 'SH_LEASE_IDLE_CEILING_S=1800' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle ceiling did not return to 1800'
 render
 [[ "$(pod_hash moca-control-plane)" == "$cp_hash" ]] || fail 'the hash did not return with the defaults'
@@ -857,6 +867,30 @@ run_setup true || fail 'the run back to the default cache drop failed'
 grep -qx 'SH_LEASE_CACHE_DROP_S=30' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle cache drop did not return to 30'
 grep -q 'WARNING: SH_LEASE_CACHE_DROP_S changes from 0 to 30' "$TMP/out" || fail 'the cache drop back to 30 does not warn'
 pass 'SBX_LEASE_CACHE_DROP_S reaches every worker bundle, 0 included, and a change names the hosts to reinstall'
+
+# 4c''''. SBX_LEASE_CACHE_DROP_CEILING_S reaches sbx-settings as SH_SANDBOX_CACHE_DROP_CEILING_S and
+# every worker bundle as SH_LEASE_CACHE_DROP_CEILING_S, so both clamp an owner's cache drop alike. It
+# moves the control plane's hash; a bundle change warns and names the hosts.
+run_setup export SBX_LEASE_CACHE_DROP_CEILING_S=600 || fail 'a run with a cache drop ceiling failed'
+[[ "$(cm sbx-settings SH_SANDBOX_CACHE_DROP_CEILING_S)" == 600 ]] || fail 'SBX_LEASE_CACHE_DROP_CEILING_S not written'
+for w in sbx_default sbx_py312; do
+  grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=600' "$GEN/workers/$w/worker.env" || fail "the $w bundle's cache drop ceiling is not 600"
+  [[ "$(grep -c '^SH_LEASE_CACHE_DROP_CEILING_S=' "$GEN/workers/$w/worker.env")" == 1 ]] ||
+    fail "the $w bundle has the cache drop ceiling twice"
+done
+grep -q 'WARNING: SH_LEASE_CACHE_DROP_CEILING_S changes from 1800 to 600' "$TMP/out" ||
+  fail 'a cache drop ceiling change does not warn, naming SH_LEASE_CACHE_DROP_CEILING_S and both values'
+grep -q 'WARNING: SH_LEASE_CACHE_DROP_CEILING_S changed: re-run deploy/sbx/install-host.sh now on the host of each of: sbx_default sbx_py312' "$TMP/out" ||
+  fail 'a cache drop ceiling change does not end by naming the hosts to reinstall'
+render
+[[ "$(pod_hash moca-control-plane)" != "$cp_hash" ]] || fail 'the cache drop ceiling is not in the settings hash'
+grep -A4 -- '- name: SH_SANDBOX_CACHE_DROP_CEILING_S$' "$TMP/render.yaml" | grep -q 'name: sbx-settings' ||
+  fail 'the control plane does not read SH_SANDBOX_CACHE_DROP_CEILING_S from sbx-settings'
+run_setup true || fail 'the run back to the default cache drop ceiling failed'
+grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=1800' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle cache drop ceiling did not return to 1800'
+render
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash" ]] || fail 'the hash did not return with the default cache drop ceiling'
+pass 'SBX_LEASE_CACHE_DROP_CEILING_S reaches sbx-settings and every worker bundle, moves the hash, and a change names the hosts'
 
 # 4c''. A running worker keeps the SH_LEASE_IDLE_CEILING_S it was installed with until install-host.sh
 # is re-run on its host, so a ceiling change names the hosts to reinstall. A warning, not a refusal:
@@ -895,11 +929,12 @@ grep -q 'WARNING: SH_LEASE_IDLE_CEILING_S changes from 1800 to 600' "$TMP/out" |
 run_setup export SBX_ACK_HOSTS=1 || fail 'the run back to the defaults failed'
 pass 'a ceiling change warns and names the hosts to reinstall (with a lifetime change, one line, each host once)'
 
-# 4d. The janitor's wait (spec §8.1, §8.3): default max(60, TTL + 5) minutes, so the default at the
-# longest token lifetime (60 min) is 65 min, not the refused 60; an explicit one must exceed TTL + 30 s.
-run_setup export SBX_TOKEN_TTL_MINUTES=60 || fail 'the default janitor wait was refused at a 60 min token lifetime'
+# 4d. The janitor's wait (spec §8.1, §8.3): per-exec only, default max(60, TTL + 5) minutes, so the
+# default at the longest token lifetime (60 min) is 65 min, not the refused 60; an explicit one must
+# exceed TTL + 30 s. (With a lease mode allowed, the default since #844, 4d' raises it further.)
+run_setup export SBX_MODES_ALLOWED=per-exec SBX_TOKEN_TTL_MINUTES=60 || fail 'the default janitor wait was refused at a 60 min token lifetime'
 grep -qx 'SBX_JANITOR_AGE=3900' "$GEN/janitor/janitor.env" || fail "default wait at TTL 60 is not 65 min: $(cat "$GEN/janitor/janitor.env")"
-run_setup export SBX_TOKEN_TTL_MINUTES=60 SBX_JANITOR_WAIT_MINUTES=61 || fail 'a 61 min wait was refused at a 60 min token lifetime'
+run_setup export SBX_MODES_ALLOWED=per-exec SBX_TOKEN_TTL_MINUTES=60 SBX_JANITOR_WAIT_MINUTES=61 || fail 'a 61 min wait was refused at a 60 min token lifetime'
 grep -qx 'SBX_JANITOR_AGE=3660' "$GEN/janitor/janitor.env" || fail 'SBX_JANITOR_WAIT_MINUTES=61 is not 3660 s'
 run_setup export SBX_JANITOR_WAIT_MINUTES=120 || fail 'a 120 min wait was refused'
 grep -qx 'SBX_JANITOR_AGE=7200' "$GEN/janitor/janitor.env" || fail 'SBX_JANITOR_WAIT_MINUTES=120 is not 7200 s'
@@ -909,12 +944,25 @@ pass 'the janitor wait defaults to max(60, TTL + 5) min (65 at TTL 60), and an e
 # minted before a delete keeps a lease live for its lifetime plus 30 s plus the idle timeout, so the
 # wait must exceed all three; the defaults (15 min, 1800 s) pass. Per-exec only, the ceiling is unused.
 run_setup export SBX_MODES_ALLOWED=per-exec,lease || fail 'the default wait was refused with lease allowed at the default ceiling'
+grep -qx 'SBX_JANITOR_AGE=3600' "$GEN/janitor/janitor.env" || fail 'the default wait moved at the default ceiling (60 min already exceeds 2730 s)'
+# Left unset, the wait is raised to the lease bound rather than refused (#844: lease is allowed by
+# default, so an upgrade with a longer token lifetime or ceiling must not stop at this check).
+run_setup true || fail 'the default modes with the default wait failed'
+grep -qx 'SBX_JANITOR_AGE=3600' "$GEN/janitor/janitor.env" || fail 'the default modes moved the default wait'
+run_setup export SBX_IDLE_CEILING_S=3600 || fail 'an unset wait was not raised for a 3600 s ceiling'
+grep -qx 'SBX_JANITOR_AGE=4560' "$GEN/janitor/janitor.env" || fail "an unset wait at a 3600 s ceiling is not 76 min (4560 s > 4530 s): $(cat "$GEN/janitor/janitor.env")"
+grep -q 'SBX_JANITOR_WAIT_MINUTES unset or empty: 76 min.*re-run install-host.sh --janitor' "$TMP/out" || fail "the raise is not logged with the reinstall step: $(cat "$TMP/out")"
+run_setup export SBX_IDLE_CEILING_S=3600 SBX_JANITOR_WAIT_MINUTES= || fail 'an empty wait was not raised like an unset one'
+grep -qx 'SBX_JANITOR_AGE=4560' "$GEN/janitor/janitor.env" || fail 'an empty wait at a 3600 s ceiling is not 76 min'
+run_setup export SBX_TOKEN_TTL_MINUTES=60 || fail 'an unset wait was not raised for a 60 min token lifetime'
+grep -qx 'SBX_JANITOR_AGE=5460' "$GEN/janitor/janitor.env" || fail 'an unset wait at TTL 60 is not 91 min (5460 s > 5430 s)'
 run_setup export SBX_MODES_ALLOWED=per-exec,lease SBX_IDLE_CEILING_S=3600 SBX_JANITOR_WAIT_MINUTES=76 ||
   fail 'a 76 min wait (4560 s > 4530 s) was refused'
 grep -qx 'SBX_JANITOR_AGE=4560' "$GEN/janitor/janitor.env" || fail 'SBX_JANITOR_WAIT_MINUTES=76 is not 4560 s'
-run_setup export SBX_IDLE_CEILING_S=86400 || fail 'the 86400 s ceiling was refused with per-exec only'
+run_setup export SBX_MODES_ALLOWED=per-exec SBX_IDLE_CEILING_S=86400 || fail 'the 86400 s ceiling was refused with per-exec only'
+grep -qx 'SBX_JANITOR_AGE=3600' "$GEN/janitor/janitor.env" || fail 'per-exec only, the ceiling moved the janitor wait'
 run_setup true || fail 'the run back to the defaults failed'
-pass 'the idle ceiling is at most 86400 s, and with a lease mode the janitor wait must exceed TTL + 30 s + the ceiling'
+pass 'the idle ceiling is at most 86400 s; with a lease mode an unset janitor wait is raised past TTL + 30 s + the ceiling, and an explicit one must exceed it'
 
 # 4e. An API CA (SBX_API_CA_FILE) for a Route certificate the host does not trust: bundled, then
 # dropped from the bundle when unset again.
@@ -1335,7 +1383,7 @@ HASH="$({
     'SH_SANDBOX_EXEC_ENDPOINT=sbx-exec.apps.example.invalid:443' 'SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' \
     'SH_SANDBOX_LIFETIME_SECONDS=604800' 'SH_SANDBOX_MAX_LIFETIME_SECONDS=2592000' 'SH_SANDBOX_TOKEN_TTL_SECONDS=900' 'SH_SANDBOX_RETENTION_SECONDS=1209600' \
     'SH_SANDBOX_MAX_PER_SUBJECT=3' 'SH_SANDBOX_MAX_TOTAL=40' 'SH_SANDBOX_MAX_INFLIGHT=2' \
-    'SH_SANDBOX_MODES_ALLOWED=per-exec' 'SH_SANDBOX_IDLE_CEILING_S=1800' "SH_SANDBOX_EXEC_CA=$(cat "$GEN/exec-ca.crt")"
+    'SH_SANDBOX_MODES_ALLOWED=per-exec,lease' 'SH_SANDBOX_IDLE_CEILING_S=1800' 'SH_SANDBOX_CACHE_DROP_CEILING_S=1800' "SH_SANDBOX_EXEC_CA=$(cat "$GEN/exec-ca.crt")"
   raw_val sbx-token-keys PUBLIC_KEYS
   raw_val moca-relay-tls tls.crt
   raw_val sbx-exec-tls tls.crt
@@ -1380,7 +1428,7 @@ GOLD
 diff <(expected_off_kustomization) "$K" >"$TMP/golden.diff" || { cat "$TMP/golden.diff" >&2; fail 'the generated kustomization.yaml with egress off is not today'"'"'s'; }
 jq -e '.data | keys == ["SH_ADMIN_SUBJECTS","SH_API_TOKEN_TTL_SECONDS","SH_GITHUB_CLIENT_ID","SH_SESSION_TOKEN_TTL_SECONDS"]' \
   "$MOCK_STATE/configmap-moca-settings.json" >/dev/null || fail 'moca-settings keys changed with egress off'
-jq -e '.data | keys == ["SH_ALLOWED_SUBJECTS","SH_SANDBOX_EXEC_CA","SH_SANDBOX_EXEC_ENDPOINT","SH_SANDBOX_IDLE_CEILING_S","SH_SANDBOX_LIFETIME_SECONDS","SH_SANDBOX_MAX_INFLIGHT","SH_SANDBOX_MAX_LIFETIME_SECONDS","SH_SANDBOX_MAX_PER_SUBJECT","SH_SANDBOX_MAX_TOTAL","SH_SANDBOX_MODES_ALLOWED","SH_SANDBOX_RETENTION_SECONDS","SH_SANDBOX_TEMPLATES","SH_SANDBOX_TOKEN_ISSUER","SH_SANDBOX_TOKEN_TTL_SECONDS"]' \
+jq -e '.data | keys == ["SH_ALLOWED_SUBJECTS","SH_SANDBOX_CACHE_DROP_CEILING_S","SH_SANDBOX_EXEC_CA","SH_SANDBOX_EXEC_ENDPOINT","SH_SANDBOX_IDLE_CEILING_S","SH_SANDBOX_LIFETIME_SECONDS","SH_SANDBOX_MAX_INFLIGHT","SH_SANDBOX_MAX_LIFETIME_SECONDS","SH_SANDBOX_MAX_PER_SUBJECT","SH_SANDBOX_MAX_TOTAL","SH_SANDBOX_MODES_ALLOWED","SH_SANDBOX_RETENTION_SECONDS","SH_SANDBOX_TEMPLATES","SH_SANDBOX_TOKEN_ISSUER","SH_SANDBOX_TOKEN_TTL_SECONDS"]' \
   "$MOCK_STATE/configmap-sbx-settings.json" >/dev/null || fail 'sbx-settings keys changed with egress off'
 [[ "$(applied_names)" == 'configmap moca-settings;configmap sbx-settings;secret moca-mu1;secret moca-redis;secret moca-relay;secret moca-relay-sandbox-tokens;secret moca-relay-tls;secret sbx-exec-tls;secret sbx-token-keys;' ]] ||
   fail "the applied object set changed with egress off: $(applied_names)"
@@ -1819,10 +1867,11 @@ redis_sts "$VK"
 ! grep -qE 'apply|patch|delete' "$MOCK_LOG" || fail 'changed something after a failing kubectl get of the redis StatefulSet'
 pass 'refuses to switch an existing non-Valkey redis StatefulSet to Valkey without SBX_REDIS_IMAGE, naming its image; Valkey, a fresh namespace or SBX_REDIS_IMAGE proceed'
 
-# 19. The relay's control listener (#338) behind SBX_RELEASE_CONTROL=1: the release bearer in a
-#     Secret of its own (moca-relay-release), both pods' hashes over it, the component last, and with
-#     the switch off nothing at all changes -- the relay's hash, its Services and NetworkPolicies and
-#     the generated kustomization are today's (14a holds the golden copy; this compares the renders).
+# 19. The relay's control listener (#338), on unless SBX_RELEASE_CONTROL=0 (#879): the release bearer
+#     in a Secret of its own (moca-relay-release), both pods' hashes over it, the component last, and
+#     with the switch at 0 nothing at all changes -- the relay's hash, its Services and NetworkPolicies
+#     and the generated kustomization are the pre-listener ones (14a holds the golden copy; this
+#     compares the renders). base_env sets 0; unset is checked against 1 below.
 # The rendered objects as one JSON array (kubectl label --local is only a YAML-to-JSON converter).
 render_json() { KUBECONFIG=/dev/null "$REAL_KUBECTL" label --local -f "$TMP/render.yaml" sbx-render- -o json | jq -s . >"$TMP/render.json"; }
 robj() { jq -c --arg k "$1" --arg n "$2" '.[] | select(.kind == $k and .metadata.name == $n)' "$TMP/render.json"; }
@@ -1833,19 +1882,14 @@ relay_objects() {
     (.kind == "NetworkPolicy" and .spec.podSelector.matchLabels.app == "sandbox-relay"))]' "$TMP/render.json"
 }
 reset_state
-run_setup true || fail 'release off (unset) failed'
-cp "$K" "$TMP/release-unset.yaml"
+run_setup true || fail 'release off (SBX_RELEASE_CONTROL=0) failed'
 render; render_json; relay_objects >"$TMP/relay-unset.json"
 relay_off="$(pod_hash sandbox-relay)" cp_off="$(pod_hash moca-control-plane)"
-run_setup export SBX_RELEASE_CONTROL=0 || fail 'SBX_RELEASE_CONTROL=0 failed'
-cmp -s "$TMP/release-unset.yaml" "$K" || fail 'SBX_RELEASE_CONTROL=0 differs from unset'
-render; render_json
-diff <(relay_objects) "$TMP/relay-unset.json" >/dev/null || fail 'SBX_RELEASE_CONTROL=0 changed the relay, its Services or NetworkPolicies'
 [[ ! -e "$MOCK_STATE/secret-moca-relay-release.json" ]] || fail 'release off generated moca-relay-release'
 ! grep -q 'moca-relay-release\|relay-release-control' "$K" "$MOCK_LOG" || fail 'release off touched the release Secret or component'
 ! grep -q 'MOCA_RELAY_CONTROL_ADDR\|SH_RELAY_CONTROL_URL\|sandbox-relay-control\|9445' "$TMP/render.yaml" || fail 'release off renders the control listener'
 [[ "$(pod_hash sandbox-relay)" == "$relay_off" && "$(pod_hash moca-control-plane)" == "$cp_off" ]] || fail 'release off moved a hash'
-pass 'release off (unset or 0): no Secret, no component, the relay, its Services and NetworkPolicies and both hashes as before'
+pass 'release off (0): no Secret, no component, the relay, its Services and NetworkPolicies and both hashes as before'
 
 mu1_before="$(jq -cS '.data' "$MOCK_STATE/secret-moca-mu1.json")"
 run_setup export SBX_RELEASE_CONTROL=1 || fail "release on failed: $(cat "$TMP/out")"
@@ -1876,6 +1920,11 @@ run_setup export SBX_RELEASE_CONTROL=1 || fail 'release re-run failed'
 render
 [[ "$(secret_val moca-relay-release MOCA_RELAY_RELEASE_TOKEN)" == "$rt" ]] || fail 'a re-run rotated the release token'
 [[ "$(pod_hash sandbox-relay)" == "$relay_on" && "$(pod_hash moca-control-plane)" == "$cp_on" ]] || fail 'a re-run moved a hash'
+# The default (#879): unset is on, and renders exactly what 1 does.
+cp "$K" "$TMP/release-on.yaml"
+run_setup unset SBX_RELEASE_CONTROL || fail "release unset failed: $(cat "$TMP/out")"
+cmp -s "$TMP/release-on.yaml" "$K" || fail 'SBX_RELEASE_CONTROL unset differs from 1'
+[[ "$(secret_val moca-relay-release MOCA_RELAY_RELEASE_TOKEN)" == "$rt" ]] || fail 'the unset run rotated the release token'
 # Rotating it (delete the key, re-run) rolls the relay and the control plane, and leaves moca-mu1.
 kubectl patch secret moca-relay-release -n moca-sbx-test --type=merge -p '{"data":{"MOCA_RELAY_RELEASE_TOKEN":null}}' >/dev/null
 mu1_before="$(jq -cS '.data' "$MOCK_STATE/secret-moca-mu1.json")"
@@ -1923,3 +1972,70 @@ render; render_json
 [[ "$(robj Deployment moca-control-plane | jq -r '.spec.template.spec.volumes[] | select(.name == "credentials") | .projected.sources[] | select(.secret.name == "moca-relay-release") | .secret.optional')" == true ]] || fail "combined's control plane does not mount the release token"
 GEN="$GEN0"
 pass 'SBX_PROFILE=combined with SBX_RELEASE_CONTROL=1 renders the listener in its namespace and mounts the token in the control plane'
+
+# 20. Test users (ADR-0045) behind SBX_TEST_USERS and SBX_TEST_USERS_ENROLLED: the shared secret
+#     in moca-test-users alone (kept, never in argv), the count in moca-settings, the enrollment
+#     flag in sbx-settings with its Component, the hashes rolling on rotation, off back to today's
+#     objects, and the knobs refused on combined.
+refuse_each reset_state '' \
+  'export SBX_TEST_USERS=x => SBX_TEST_USERS must be a whole number of users, 0-1000' \
+  'export SBX_TEST_USERS=1001 => SBX_TEST_USERS must be a whole number of users, 0-1000' \
+  'export SBX_TEST_USERS=-1 => SBX_TEST_USERS must be a whole number of users, 0-1000' \
+  'export SBX_TEST_USERS_ENROLLED=2 => SBX_TEST_USERS_ENROLLED must be unset or 1' \
+  'export SBX_TEST_USERS_ENROLLED=true => SBX_TEST_USERS_ENROLLED must be unset or 1' \
+  'export SBX_TEST_USERS_ENROLLED=yes => SBX_TEST_USERS_ENROLLED must be unset or 1' \
+  'export SBX_TEST_USERS_ENROLLED=1 => SBX_TEST_USERS_ENROLLED needs SBX_TEST_USERS' \
+  'export SBX_TEST_USERS=5 => SBX_TEST_USERS_ACK=i-know-this-is-not-for-production' \
+  'export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production => SBX_TEST_USERS=5 needs SBX_TEST_USERS_ENROLLED=1'
+pass 'the test-user knobs are refused before anything applies: a bad count, a near-miss switch, the flag without a count, the count without the flag'
+
+reset_state
+run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 || fail "test users on failed: $(cat "$TMP/out")"
+[[ -f "$MOCK_STATE/secret-moca-test-users.json" ]] || fail 'no moca-test-users Secret'
+[[ "$(secret_val moca-test-users SH_TEST_USER_SECRET)" =~ ^[[:graph:]]{32,}$ ]] || fail 'no kept 32+ printable test-user secret'
+! grep -qF -- "$(secret_val moca-test-users SH_TEST_USER_SECRET)" "$MOCK_LOG" "$TMP/out" || fail 'the test-user secret reached argv or the log'
+[[ "$(cm moca-settings SH_TEST_USERS)" == 5 ]] || fail 'SH_TEST_USERS is not in moca-settings'
+[[ "$(cm sbx-settings SH_SANDBOX_TEST_USERS_ENROLLED)" == true ]] || fail 'the enrollment flag is not in sbx-settings'
+grep -q -- '- ../../k8s/overlays/ocp-sbx/test-users' "$K" || fail 'the test-users Component is not listed'
+render; render_json
+grep -q 'SH_SANDBOX_TEST_USERS_ENROLLED' "$TMP/render.yaml" || fail 'the rendered control plane has no enrollment env'
+[[ "$(robj Deployment moca-control-plane | jq -r '.spec.template.spec.volumes[] | select(.name == "credentials") | .projected.sources[] | select(.secret.name == "moca-test-users") | .secret.optional')" == true ]] ||
+  fail 'the credentials volume does not project moca-test-users as an optional source'
+cp_hash="$(pod_hash moca-control-plane)"
+sec="$(secret_val moca-test-users SH_TEST_USER_SECRET)"
+pass 'test users on: a kept secret in moca-test-users alone, the count and the flag in the ConfigMaps, the Component listed and rendered'
+
+# A re-run keeps the secret and the hashes; rotating it (the Secret deleted) rolls the control plane.
+run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 || fail 'the test-users re-run failed'
+[[ "$(secret_val moca-test-users SH_TEST_USER_SECRET)" == "$sec" ]] || fail 'a re-run rotated the test-user secret'
+render
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash" ]] || fail 'a re-run rolled the control plane'
+rm "$MOCK_STATE/secret-moca-test-users.json"
+run_setup export SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1 || fail 'the rotation run failed'
+[[ "$(secret_val moca-test-users SH_TEST_USER_SECRET)" != "$sec" ]] || fail 'a deleted Secret was not regenerated'
+render
+[[ "$(pod_hash moca-control-plane)" != "$cp_hash" ]] || fail 'a rotated test-user secret did not roll the control plane'
+! grep -qF -- "$sec" "$MOCK_LOG" || fail 'the old test-user secret reached argv'
+pass 'a re-run keeps the secret and the hash; deleting the Secret regenerates it and rolls the control plane'
+
+# Turning test users off deletes the Secret, prunes both keys, drops the Component, and renders as
+# an off run always did.
+run_setup true || fail 'the off run failed'
+[[ ! -e "$MOCK_STATE/secret-moca-test-users.json" ]] || fail 'test users off left the moca-test-users Secret'
+[[ "$(cm moca-settings SH_TEST_USERS)" == '' ]] || fail 'test users off left SH_TEST_USERS in moca-settings'
+[[ "$(cm sbx-settings SH_SANDBOX_TEST_USERS_ENROLLED)" == '' ]] || fail 'test users off left the enrollment flag'
+! grep -q 'test-users' "$K" || fail 'test users off left the Component listed'
+render
+! grep -q 'SH_SANDBOX_TEST_USERS_ENROLLED' "$TMP/render.yaml" || fail 'test users off left the enrollment env rendered'
+pass 'test users off: the Secret deleted, both keys pruned, the Component and its env gone'
+
+# On combined the knobs are refused (this installer keeps test users off there), before anything
+# is applied.
+reset_state
+RW="ghcr.io/example/moca-remote-worker@sha256:$(printf 'a%.0s' {1..64})"
+MI="ghcr.io/example/moca@sha256:$(printf 'b%.0s' {1..64})"
+! run_setup eval "export SBX_PROFILE=combined SBX_MOCA_HOST=moca.apps.example.invalid SBX_NAMESPACE=moca-sbx-combined-test SBX_SANDBOX_IMAGE=$RW SBX_IMAGE=$MI SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1" ||
+  fail 'SBX_TEST_USERS was accepted on combined'
+grep -q 'SBX_TEST_USERS is not supported with SBX_PROFILE=combined' "$TMP/out" || fail "the combined refusal: $(tail -2 "$TMP/out")"
+! grep -qE 'apply|patch|delete' "$MOCK_LOG" || fail 'the combined refusal changed something first'
+pass 'SBX_TEST_USERS with SBX_PROFILE=combined: refused before anything applies'

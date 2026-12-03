@@ -21,6 +21,7 @@ import { MEMBER_SUBJECT_FORMS, MEMBER_SUBJECT_RE } from './identity.js';
 import {
   isEnrolledForSandbox,
   MIN_IDLE_TIMEOUT_S,
+  MIN_CACHE_DROP_S,
   MIN_SANDBOX_LIFETIME_S,
   type SandboxConfig,
 } from './sandbox-config.js';
@@ -179,6 +180,7 @@ function sandboxBody(v: SandboxView, cfg: SandboxConfig) {
     labels: v.labels,
     mode: v.mode,
     idleTimeoutS: v.idleTimeoutS,
+    cacheDropS: v.cacheDropS ?? 0,
     modeEpoch: v.modeEpoch,
     idleLifetimeS: lifetimeOf(cfg, v),
   };
@@ -242,6 +244,22 @@ function parseIdleTimeout(raw: unknown, cfg: SandboxConfig): number {
   return raw as number;
 }
 
+/** The owner's lease page-cache drop delay: omitted is 0 (the worker's); given, 30..the ceiling. */
+function parseCacheDrop(raw: unknown, cfg: SandboxConfig): number {
+  if (raw === undefined) return 0;
+  if (
+    !Number.isSafeInteger(raw) ||
+    (raw as number) < MIN_CACHE_DROP_S ||
+    (raw as number) > cfg.cacheDropCeilingS
+  ) {
+    throw new CpError(
+      'invalid_request',
+      `cacheDropS must be an integer from ${MIN_CACHE_DROP_S} to ${cfg.cacheDropCeilingS}`,
+    );
+  }
+  return raw as number;
+}
+
 /**
  * Expiry is computed (spec §5.2): a sandbox past its expiresAt, or deleted, refuses here with no job
  * run. A record past its retention never gets here: the store's get has purged it (404).
@@ -287,7 +305,13 @@ async function underPolicy(
 ): Promise<SandboxRecord> {
   const { cfg, store } = service(deps);
   if (rec.mode === 'per-exec' || cfg.modesAllowed.has(rec.mode)) return rec;
-  const changed = await store.setMode(rec.id, 'per-exec', rec.idleTimeoutS, now);
+  const changed = await store.setMode(
+    rec.id,
+    'per-exec',
+    rec.idleTimeoutS,
+    rec.cacheDropS ?? 0,
+    now,
+  );
   if (!changed) return refuseGone(store, rec.id, now);
   const next = changed.record;
   await auditBestEffort(deps, 'sandbox_mode_changed', rec.id, {
@@ -336,6 +360,10 @@ async function extend(deps: CpDeps, rec: SandboxRecord, now: number): Promise<Sa
  */
 const idleClaim = (deps: CpDeps, rec: SandboxRecord): number =>
   Math.min(rec.idleTimeoutS, service(deps).cfg.idleCeilingS);
+
+/** The cache drop a sandbox token carries, clamped to the ceiling as idleClaim is. 0 stays 0. */
+const cacheDropClaim = (deps: CpDeps, rec: SandboxRecord): number =>
+  Math.min(rec.cacheDropS ?? 0, service(deps).cfg.cacheDropCeilingS);
 
 /** A set-mode token for the record's mode and epoch, as they are now (spec §8.2). */
 function setModeTokenFor(deps: CpDeps, rec: SandboxRecord, now: number): string {
@@ -1022,6 +1050,29 @@ function policyStore(deps: CpDeps): PolicyStore {
   return deps.policy;
 }
 
+/** The back-off a maintenance refusal asks for: the flag has no end time, so it is a plain retry. */
+const MAINTENANCE_RETRY_S = 30;
+
+/**
+ * Refuses new work while an admin holds the policy's `maintenance` (#1066): a new sandbox and a new
+ * activation lease, which together are everything that puts work on a host, so an operator drains
+ * to 0 live sandboxes (`GET /v1/sandboxes?all=1`) and restarts without a create landing just after
+ * the count. Execs, deletes, releases and every read go on, so nothing already running is
+ * disturbed. A deployment with no policy store (SH_PROVENANCE_DIR unset) has no flag to hold and is
+ * never in maintenance.
+ */
+async function refuseInMaintenance(deps: CpDeps, what: string): Promise<void> {
+  if (!deps.policy) return;
+  if ((await deps.policy.current()).policy.maintenance !== true) return;
+  throw new CpError(
+    'maintenance',
+    `the sandbox service is in maintenance: ${what} until an admin clears it (live sandboxes keep running)`,
+    undefined,
+    undefined,
+    MAINTENANCE_RETRY_S,
+  );
+}
+
 /** `b-` and the same 26 random hex characters a sandbox id takes (sandboxId: a UUID's fixed nibbles dropped). */
 const buildHandle = (raw: string): string => `b-${sandboxId(raw).slice('sbx-'.length)}`;
 
@@ -1698,6 +1749,9 @@ async function takeLease(
   reason: 'owner' | 'first_use',
 ): Promise<{ until: number; host: string | null }> {
   if (!hostManaged(target)) throw deploymentRun(d0.id);
+  // Every lease -- the activate route's, and the one a sandbox or session create takes on first use
+  // (requireActive) -- so maintenance stops a build being started on a host by any path.
+  await refuseInMaintenance(deps, 'no activation is taken');
   const { cat } = writable(deps);
   return activationLock(cat).run('activation', () =>
     takeLeaseLocked(deps, p, d0, target, leaseSeconds, reason),
@@ -3022,6 +3076,9 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
   createSandbox: async (ctx, deps) => {
     const p = requireEnrolled(ctx, deps);
     const { cfg, store } = service(deps);
+    // Before anything is read or written: a create on an already-active build takes no lease, so
+    // this is what maintenance stops (#1066).
+    await refuseInMaintenance(deps, 'no sandbox is created');
     const b = asRecord(ctx.body);
     if (typeof b.template !== 'string')
       throw new CpError('invalid_request', 'template is required');
@@ -3034,6 +3091,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const labels = parseLabels(b.labels);
     const mode = b.mode === undefined ? 'per-exec' : parseMode(b.mode, cfg);
     const idleTimeoutS = parseIdleTimeout(b.idleTimeoutS, cfg);
+    const cacheDropS = parseCacheDrop(b.cacheDropS, cfg);
     const idleLifetimeS = parseLifetime(b.idleLifetimeS, cfg);
     await requireActive(deps, p, template, b.activate !== false);
     const now = seconds(deps);
@@ -3055,6 +3113,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       idleLifetimeS,
       mode,
       idleTimeoutS,
+      ...(cacheDropS ? { cacheDropS } : {}),
       // Per-exec is epoch 0, as every sandbox made before modes existed is. A lease mode starts at
       // 1 (ruling R8): the worker serves every epoch-0 Exec as unversioned per-Exec, so a lease at
       // 0 could never be served. At 1 it is served per-Exec only until the first set_mode makes
@@ -3213,6 +3272,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       mode: rec.mode,
       modeEpoch: rec.modeEpoch,
       idleTimeoutS: idleClaim(deps, rec),
+      cacheDropS: cacheDropClaim(deps, rec),
       ttlSeconds: cfg.tokenTtlS,
       notAfter: rec.expiresAt,
       iss: cfg.issuer,
@@ -3253,10 +3313,11 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       );
     const mode = parseMode(b.mode, cfg);
     const idleTimeoutS = parseIdleTimeout(b.idleTimeoutS, cfg);
+    const cacheDropS = parseCacheDrop(b.cacheDropS, cfg);
     // A mode change is activity: slide the deadline first, so a refusal (a delete that landed since
     // the read) or a Redis failure leaves the epoch alone; setMode's read-back carries the move.
     await extend(deps, rec, now);
-    const changed = await store.setMode(rec.id, mode, idleTimeoutS, now);
+    const changed = await store.setMode(rec.id, mode, idleTimeoutS, cacheDropS, now);
     // Deleted, expired or past retention since the read above.
     if (!changed) return refuseGone(store, rec.id, now);
     const next = changed.record;

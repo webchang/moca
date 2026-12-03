@@ -213,7 +213,7 @@ func TestRunnerLogsTheWorkspaceKeyAndVMOfEveryExec(t *testing.T) {
 func TestRunnerExecLogCarriesTheExecTimingOfTheOptInLine(t *testing.T) {
 	p, lc, _ := testPool(t)
 	lc.setRunFn(func(_ *fakeVM, _ Command, _ Sink) (Result, error) {
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond) // timing: Runner measures dur_ms on the wall clock, so the Run takes real time
 		return Result{}, nil
 	})
 	var lines, timing []string
@@ -253,6 +253,34 @@ func TestRunnerExecLogCarriesTheExecTimingOfTheOptInLine(t *testing.T) {
 	}
 	if d, err := strconv.ParseFloat(field(lines[0], "dur_ms"), 64); err != nil || d < 5 {
 		t.Fatalf("dur_ms = %q, want at least the run's 5 ms", field(lines[0], "dur_ms"))
+	}
+}
+
+// The always-on line carries the Exec's memory figures (#1064), which is what a template's
+// guest and host sizes are set from: the guest's own peak, and the VMM process's
+// Private_Dirty at its peak and at the end. By value: they are figures, not timings.
+func TestRunnerExecLogCarriesTheMemoryFigures(t *testing.T) {
+	p, lc, _ := testPool(t)
+	lc.setRunFn(func(_ *fakeVM, _ Command, _ Sink) (Result, error) {
+		return Result{GuestPeakKB: 401408}, nil
+	})
+	var lines []string
+	prev := execLog
+	execLog = func(format string, a ...any) { lines = append(lines, fmt.Sprintf(format, a...)) }
+	t.Cleanup(func() { execLog = prev })
+
+	_, _ = Runner{Pool: p}.Run(context.Background(), wexec.Spec{
+		ReqID: 12, Command: "true", WorkspaceKey: "sess-peak",
+	}, newFrameSink())
+	if len(lines) != 1 {
+		t.Fatalf("got %d exec log lines, want 1: %q", len(lines), lines)
+	}
+	if !strings.Contains(lines[0], " guest_peak_kb=401408") {
+		t.Fatalf("exec log %q lacks guest_peak_kb=401408", lines[0])
+	}
+	host := fmt.Sprintf(" priv_dirty_peak_kb=%d priv_dirty_end_kb=%d", fakeVMPrivDirtyKB, fakeVMPrivDirtyKB)
+	if !strings.Contains(lines[0], host) {
+		t.Fatalf("exec log %q lacks%s", lines[0], host)
 	}
 }
 
@@ -336,7 +364,7 @@ func TestRunnerForwardsLeaseFields(t *testing.T) {
 	mustSetMode(t, p, "k", ModeLeaseProcesses, 4)
 
 	s := leaseSpec(1, 4)
-	s.Mode, s.IdleTimeoutS, s.Keepalive = "lease+processes", 90, true
+	s.Mode, s.IdleTimeoutS, s.Keepalive, s.CacheDropAfterS = "lease+processes", 90, true, 120
 	runLease(t, r, s)
 	// A per-exec Exec with a nonzero epoch (a per-exec token after a downgrade) takes the
 	// per-Exec path unchanged: per-exec, its epoch forwarded, no refusal.
@@ -345,7 +373,8 @@ func TestRunnerForwardsLeaseFields(t *testing.T) {
 	}
 
 	want := []Exec{
-		{ReqID: 1, Command: "work", TimeoutS: 30, Mode: ModeLeaseProcesses, ModeEpoch: 4, IdleTimeout: 90 * time.Second, Keepalive: true},
+		// timing: an expected Exec value; nothing is armed from it
+		{ReqID: 1, Command: "work", TimeoutS: 30, Mode: ModeLeaseProcesses, ModeEpoch: 4, IdleTimeout: 90 * time.Second, Keepalive: true, CacheDropAfter: 2 * time.Minute},
 		{ReqID: 2, Command: "true", TimeoutS: 30, Mode: ModePerExec, ModeEpoch: 7},
 	}
 	spy.mu.Lock()
@@ -357,7 +386,8 @@ func TestRunnerForwardsLeaseFields(t *testing.T) {
 	for i := range want {
 		if got[i].ReqID != want[i].ReqID || got[i].Command != want[i].Command || got[i].TimeoutS != want[i].TimeoutS ||
 			got[i].Mode != want[i].Mode || got[i].ModeEpoch != want[i].ModeEpoch ||
-			got[i].IdleTimeout != want[i].IdleTimeout || got[i].Keepalive != want[i].Keepalive {
+			got[i].IdleTimeout != want[i].IdleTimeout || got[i].Keepalive != want[i].Keepalive ||
+			got[i].CacheDropAfter != want[i].CacheDropAfter {
 			t.Fatalf("Exec %d = %+v, want %+v", i, got[i], want[i])
 		}
 	}
@@ -495,9 +525,9 @@ func TestLeaseEndedWireString(t *testing.T) {
 		_, err := r.Run(context.Background(), s, sink)
 		errc <- err
 	}()
-	recvWithin(t, entered, "the Exec to reach the guest")
+	<-entered
 	clk.Advance(p.cfg.LeaseGraceLimit + time.Minute)
-	err := recvWithin(t, errc, "the Exec's return at the grace limit")
+	err := <-errc
 	if err == nil || err.Error() != "lease_ended(grace_limit)" {
 		t.Fatalf("err = %v, want exactly lease_ended(grace_limit)", err)
 	}

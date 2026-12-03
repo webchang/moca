@@ -28,8 +28,11 @@ type Runner struct {
 // execLog is the per-Exec audit line: which workspace (the session id), which kind and which VM. Always on --
 // it is the evidence that a session's commands ran in microVMs (#369) -- and deliberately without
 // the command, which can carry secrets. It also carries the Exec's start_ms and dur_ms, with the same
-// values as the opt-in exec-timing line, so per-Exec timing needs no SH_EXEC_TIMING. A variable so
-// tests can capture it.
+// values as the opt-in exec-timing line, so per-Exec timing needs no SH_EXEC_TIMING, and the
+// guest's own memory peak for the Exec (guest_peak_kb, #1064), 0 when the guest did not measure
+// it, beside the host side of the same Exec: the VMM process's Private_Dirty at its peak and at
+// the end (priv_dirty_peak_kb / priv_dirty_end_kb, 0 when the VM does not report it). A variable
+// so tests can capture it.
 var execLog = log.Printf
 
 func (r Runner) Run(ctx context.Context, s wexec.Spec, sink wexec.Sink) (int32, error) {
@@ -44,16 +47,17 @@ func (r Runner) Run(ctx context.Context, s wexec.Spec, sink wexec.Sink) (int32, 
 		err = kerr
 	}
 	e := Exec{
-		ReqID:       s.ReqID,
-		Command:     s.Command,
-		Stdin:       s.Stdin,
-		TimeoutS:    s.TimeoutS,
-		Streaming:   s.Streaming,
-		Mode:        mode,
-		ModeEpoch:   s.ModeEpoch,
-		IdleTimeout: time.Duration(s.IdleTimeoutS) * time.Second,
-		Keepalive:   s.Keepalive,
-		Kind:        kind,
+		ReqID:          s.ReqID,
+		Command:        s.Command,
+		Stdin:          s.Stdin,
+		TimeoutS:       s.TimeoutS,
+		Streaming:      s.Streaming,
+		Mode:           mode,
+		ModeEpoch:      s.ModeEpoch,
+		IdleTimeout:    time.Duration(s.IdleTimeoutS) * time.Second,
+		Keepalive:      s.Keepalive,
+		CacheDropAfter: time.Duration(s.CacheDropAfterS) * time.Second,
+		Kind:           kind,
 		Process: ProcessArgs{
 			Name: s.Process.Name, ID: s.Process.ID, Cwd: s.Process.Cwd,
 			Tail: int(s.Process.Tail), Signal: s.Process.Signal,
@@ -74,9 +78,11 @@ func (r Runner) Run(ctx context.Context, s wexec.Spec, sink wexec.Sink) (int32, 
 	if kerr != nil {
 		logKind = s.Kind // an unknown kind is logged as the session spelled it, never as a command
 	}
-	execLog("vmpool: exec req=%d workspace_key=%q kind=%s vm=%s cold=%q exit=%d err=%v start_ms=%d dur_ms=%.1f",
+	execLog("vmpool: exec req=%d workspace_key=%q kind=%s vm=%s cold=%q exit=%d err=%v start_ms=%d dur_ms=%.1f"+
+		" guest_peak_kb=%d priv_dirty_peak_kb=%d priv_dirty_end_kb=%d",
 		s.ReqID, s.WorkspaceKey, logKind, ph.VMID, string(ph.Cold), res.ExitCode, err,
-		start.UnixMilli(), float64(dur.Microseconds())/1000)
+		start.UnixMilli(), float64(dur.Microseconds())/1000, res.GuestPeakKB,
+		ph.PrivDirtyPeakKB, ph.PrivDirtyEndKB)
 
 	// Report dropped bytes even on a failure path: an aborted exec still delivered
 	// whatever the guest had already sent, and declaring that untruncated is a false

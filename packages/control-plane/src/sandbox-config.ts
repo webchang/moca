@@ -74,6 +74,8 @@ export interface SandboxConfig {
   modesAllowed: ReadonlySet<SandboxModeName>;
   /** `SH_SANDBOX_IDLE_CEILING_S`: the most an owner's idleTimeoutS may be. */
   idleCeilingS: number;
+  /** `SH_SANDBOX_CACHE_DROP_CEILING_S`: the most an owner's cacheDropS may be. */
+  cacheDropCeilingS: number;
   /** `SH_EGRESS_HOSTS` + `SH_CREDENTIAL_KEK`: user-scoped egress credentials (SBX0.2b); absent = off. */
   egress?: EgressConfig;
   /**
@@ -113,6 +115,14 @@ const MAX_SANDBOX_TOKEN_TTL_S = 3600;
 /** The shortest lease idle timeout an owner may set (`idleTimeoutS`); 0 means the worker's default. */
 export const MIN_IDLE_TIMEOUT_S = 30;
 
+/**
+ * The bounds of an owner's lease page-cache drop delay (`cacheDropS`); 0 means the worker's
+ * SH_LEASE_CACHE_DROP_S. The floor limits how often a drop syncs the guest's disk; the worker
+ * refuses a ceiling above a day.
+ */
+export const MIN_CACHE_DROP_S = 30;
+const MAX_CACHE_DROP_CEILING_S = 86_400;
+
 /** The shortest idle lifetime a sandbox may have (and the floor for both lifetime settings). */
 export const MIN_SANDBOX_LIFETIME_S = 3600;
 
@@ -124,13 +134,14 @@ function positive(env: NodeJS.ProcessEnv, name: string, def: number): number {
 }
 
 /**
- * `SH_SANDBOX_MODES_ALLOWED`: a comma list of mode names; absent or empty means `per-exec`, so
- * every lease mode stays off until an operator lists it (`per-exec,lease` opts in to level 1). The
- * default stays `per-exec` until plan 4's live smoke and the lease section (§11) of the SBX
- * security review (lease-mode spec §8.1). An unknown name, or a list of none, refuses boot.
+ * `SH_SANDBOX_MODES_ALLOWED`: a comma list of mode names; absent or empty means `per-exec,lease`.
+ * Level 1 is allowed by default since live smoke step 8 and the security review's §6 sign-off
+ * (lease-mode spec §8.1, #844). Owners still opt in: a create that names no mode gets `per-exec`.
+ * `lease+processes` stays off until an operator lists it (§7, v0.13.0); `per-exec` alone turns
+ * lease mode off. An unknown name, or a list of none, refuses boot.
  */
 function modesAllowedFromEnv(env: NodeJS.ProcessEnv): ReadonlySet<SandboxModeName> {
-  const names = (env.SH_SANDBOX_MODES_ALLOWED || 'per-exec')
+  const names = (env.SH_SANDBOX_MODES_ALLOWED || 'per-exec,lease')
     .split(',')
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
@@ -244,6 +255,12 @@ export function sandboxConfigFromEnv(
       `SH_SANDBOX_IDLE_CEILING_S must be at least ${MIN_IDLE_TIMEOUT_S}: the smallest idle timeout an owner may set`,
     );
   }
+  const cacheDropCeilingS = positive(env, 'SH_SANDBOX_CACHE_DROP_CEILING_S', 1800);
+  if (cacheDropCeilingS < MIN_CACHE_DROP_S || cacheDropCeilingS > MAX_CACHE_DROP_CEILING_S) {
+    throw new Error(
+      `SH_SANDBOX_CACHE_DROP_CEILING_S must be from ${MIN_CACHE_DROP_S} to ${MAX_CACHE_DROP_CEILING_S}`,
+    );
+  }
   const lifetimeS = positive(env, 'SH_SANDBOX_LIFETIME_SECONDS', 7 * 86_400);
   if (lifetimeS < MIN_SANDBOX_LIFETIME_S) {
     throw new Error(
@@ -286,6 +303,7 @@ export function sandboxConfigFromEnv(
     execEndpoint,
     modesAllowed: modesAllowedFromEnv(env),
     idleCeilingS,
+    cacheDropCeilingS,
     ...(execCa ? { execCa } : {}),
     ...(janitorToken ? { janitorToken } : {}),
     ...(egress ? { egress } : {}),

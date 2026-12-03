@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.38.0
+  version: 1.40.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -163,6 +163,7 @@ components:
             - authorization_pending
             - device_code_expired
             - identity_provider_misconfigured
+            - maintenance
             - redis_unavailable
             - internal_error
           description: snake_case error code.
@@ -607,6 +608,7 @@ components:
           labels,
           mode,
           idleTimeoutS,
+          cacheDropS,
           modeEpoch,
           idleLifetimeS,
         ]
@@ -671,6 +673,14 @@ components:
           type: integer
           minimum: 0
           description: the owner's lease idle timeout in seconds; 0 means the worker's default
+        cacheDropS:
+          type: integer
+          minimum: 0
+          description: |
+            the owner's lease page-cache drop delay in seconds: how long a lease serves no command
+            before its guest drops its clean page cache. 0 means the worker's
+            (SH_LEASE_CACHE_DROP_S); a worker with its drop off ignores it. Sandbox tokens carry it,
+            clamped to SH_SANDBOX_CACHE_DROP_CEILING_S, as the `cache_drop_s` claim
         modeEpoch:
           type: integer
           minimum: 0
@@ -1079,6 +1089,15 @@ components:
             policy_changed`) if a quota changed since its read, and one without it replaces the
             overrides with the ones it sends
           additionalProperties: { $ref: '#/components/schemas/Quota' }
+        maintenance:
+          type: boolean
+          description: |
+            maintenance (1.40.0): while true, a new sandbox (POST /v1/sandboxes) and a new
+            activation lease (POST /v1/templates/{id}/activate, and the one a create takes on first
+            use) are refused `503 maintenance` with a Retry-After, so an operator drains to 0 live
+            sandboxes and restarts without a create landing just after the count. Execs, deletes,
+            releases and reads go on. Absent: false. An admin sets it with `PUT /v1/policy`, so
+            every change is a `policy` record like any other
     Quota:
       type: object
       required: [templates, buildsQueued, active]
@@ -1867,6 +1886,14 @@ paths:
             `config_bundle_not_found`: `configRef` names a digest that is not stored (never
             uploaded, or expired). Promote the directory first. Adopting a stored bundle refreshes
             its 30-day TTL.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: |
+            `maintenance` (1.40.0), with Retry-After: the session's template is not active and the
+            policy's `maintenance` is set, so no activation is taken until an admin clears it. A
+            session on an active template is created as ever
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -3660,6 +3687,13 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: |
+            `maintenance` (1.40.0), with Retry-After: the policy's `maintenance` is set, so no
+            activation is taken until an admin clears it
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /v1/templates/{id}/deactivate:
     post:
       operationId: deactivateTemplate
@@ -4702,7 +4736,7 @@ paths:
                   enum: [per-exec, lease, lease+processes]
                   description: |
                     default `per-exec`. A lease mode must be listed in SH_SANDBOX_MODES_ALLOWED
-                    (default `per-exec`: no lease mode), else 403 `mode_not_allowed`; `per-exec`
+                    (default `per-exec,lease` from v0.12.0), else 403 `mode_not_allowed`; `per-exec`
                     always is.
                 idleTimeoutS:
                   type: integer
@@ -4711,6 +4745,13 @@ paths:
                     the lease idle timeout in seconds, at most SH_SANDBOX_IDLE_CEILING_S (default
                     1800). Omit it for the worker's default (stored as 0); an explicit 0 is refused
                     (400).
+                cacheDropS:
+                  type: integer
+                  minimum: 30
+                  description: |
+                    the lease page-cache drop delay in seconds, at most
+                    SH_SANDBOX_CACHE_DROP_CEILING_S (default 1800). Omit it for the worker's (stored
+                    as 0); an explicit 0 is refused (400).
                 idleLifetimeS:
                   type: integer
                   minimum: 3600
@@ -4765,7 +4806,9 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: redis_unavailable
+          description: |
+            `redis_unavailable`, or `maintenance` (1.40.0) with Retry-After: the policy's
+            `maintenance` is set, so no sandbox is created until an admin clears it
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -5028,6 +5071,12 @@ paths:
                   description: |
                     at most SH_SANDBOX_IDLE_CEILING_S. Omit it for the worker's default (stored as
                     0, not the previous value); an explicit 0 is refused (400).
+                cacheDropS:
+                  type: integer
+                  minimum: 30
+                  description: |
+                    at most SH_SANDBOX_CACHE_DROP_CEILING_S. Omit it for the worker's (stored as 0,
+                    not the previous value); an explicit 0 is refused (400).
       responses:
         '200':
           description: the sandbox as changed, and a set-mode token for its new epoch

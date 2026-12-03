@@ -378,10 +378,10 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     expect(readFileSync(join(ws, 'src/app.py'), 'utf8')).toBe('print("agent")\n');
     expect(await h.run(['push', '--force'])).toBe(0);
     expect(readFileSync(join(ws, 'src/app.py'), 'utf8')).toBe('print(1)\n');
-    // The 7 files `up` pushed, and the 7 agent-configuration files it wrote after its push: this
+    // The 7 files `up` pushed, and the 9 agent-configuration files it wrote after its push: this
     // fixture ignores none of them, so all are pushed. A repository that ignores them (this one
     // does) pushes fewer (ADR-0049, pinned in the agent-configuration tests below).
-    expect(h.err()).toMatch(new RegExp(`pushed 14 files \\(0\\.0 MiB\\) to ${NEW}`));
+    expect(h.err()).toMatch(new RegExp(`pushed 16 files \\(0\\.0 MiB\\) to ${NEW}`));
   });
 
   it("push is refused over the agent's new file in a source directory named build (review C1)", async () => {
@@ -419,6 +419,13 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     expect(await h.run(['push'])).toBe(1);
     expect(h.err()).toContain('(--max-file sets another cap)');
     expect(await h.run(['push', '--max-file', '13'])).toBe(0);
+    expect(statSync(join(h.ws.get(NEW).ws, 'big.bin')).size).toBe(13 << 20);
+  }, 60_000);
+
+  it('up --max-file pushes a file over 12 MiB', async () => {
+    const h = harness();
+    writeFileSync(join(h.r, 'big.bin'), Buffer.alloc(13 << 20));
+    expect(await h.run(['up', '--max-file', '13'])).toBe(0);
     expect(statSync(join(h.ws.get(NEW).ws, 'big.bin')).size).toBe(13 << 20);
   }, 60_000);
 
@@ -531,14 +538,18 @@ describe('mocactl sbx up and rm: the agent configuration (SBX0 §6.3, plan Revie
     'opencode.json',
     '.bob/settings.json',
     '.bob/mcp.json',
+    '.pi/mcp.json',
+    '.pi/settings.json',
     'CLAUDE.md',
     'AGENTS.md',
   ];
 
-  it('up configures Claude Code, OpenCode and IBM Bob after the push, and says so once', async () => {
+  it('up configures Claude Code, OpenCode, IBM Bob and Pi after the push, and says so once', async () => {
     const h = harness();
     expect(await h.run(['up'])).toBe(0);
-    expect(h.err()).toContain(`configured Claude Code, OpenCode and IBM Bob: ${CFG.join(', ')}`);
+    expect(h.err()).toContain(
+      `configured Claude Code, OpenCode, IBM Bob and Pi: ${CFG.join(', ')}`,
+    );
     expect(checkAgentConfig(h.r)).toEqual([]);
     // Pushed before it was written: the sandbox's tree is the developer's, not sbx's config.
     expect(existsSync(join(h.ws.get(NEW).ws, '.mcp.json'))).toBe(false);
@@ -568,7 +579,7 @@ describe('mocactl sbx up and rm: the agent configuration (SBX0 §6.3, plan Revie
     // This repository's own lines (#677): CLAUDE.md and .claude/settings.json are not among them.
     writeFileSync(
       join(h.r, '.gitignore'),
-      'build/\n/.bob/\n/.mcp.json\n/opencode.json\n/opencode.jsonc\n/AGENTS.md\n/.sbx/\n',
+      'build/\n/.bob/\n/.mcp.json\n/opencode.json\n/opencode.jsonc\n/AGENTS.md\n/.pi/\n/.sbx/\n',
     );
     git(h.r, 'commit', '-qam', 'ignore the agent wiring');
     expect(await h.run(['up'])).toBe(0);

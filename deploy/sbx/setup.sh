@@ -34,6 +34,23 @@
 #   SBX_ALLOWED_SUBJECTS    required; comma-separated github:<numeric id> or oidc:<provider sub>,
 #                           who may log in
 #   SBX_ADMIN_SUBJECTS      optional; comma-separated github:<numeric id> or oidc:<provider sub>
+#   SBX_TEST_USERS          optional; 1-1000: how many synthetic test:<n> logins the control plane
+#                           serves behind a shared secret (ADR-0045, dev/test only), so
+#                           `mocactl sbx login --test-user N` (#1004) works browser-free. The secret
+#                           is generated once and kept in the Secret moca-test-users; unset or 0
+#                           serves none, and a re-run deletes the Secret. Needs SBX_TEST_USERS_ACK.
+#                           Not supported with SBX_PROFILE=combined (this installer keeps test users
+#                           off there)
+#   SBX_TEST_USERS_ACK      required with SBX_TEST_USERS: the literal i-know-this-is-not-for-production,
+#                           the acknowledgement deploy/k8s/setup.sh asks for on --target ocp (the
+#                           shared-cluster target): a stale export in the env file would quietly
+#                           keep a password-gated login path alive, so the switch names its own risk
+#   SBX_TEST_USERS_ENROLLED optional; unset or 1: also enrol test:1..SBX_TEST_USERS for the sandbox
+#                           routes (SH_SANDBOX_TEST_USERS_ENROLLED, #1018), without naming each one
+#                           in SBX_ALLOWED_SUBJECTS. On this profile ENROLLMENT IS THE LOGIN GATE:
+#                           every holder of the shared secret gets a working account that may create
+#                           and exec into sandboxes -- dev/test only. Needs SBX_TEST_USERS, exactly
+#                           as the control plane refuses the flag without a count at boot (#1023)
 #   SBX_TEMPLATES_FILE      required; JSON list [{id, worker, description, tools}], every worker in
 #                           SBX_WORKERS
 #   SBX_WORKSPACE_FS_GIB    required; the KVM host's workspace filesystem size, for the disk check
@@ -63,10 +80,11 @@
 #   SBX_RETENTION_DAYS      optional; 1-90, default 14: how long a terminated sandbox stays listed
 #   SBX_MAX_PER_SUBJECT, SBX_MAX_TOTAL   optional; live-sandbox quotas, default 3 and 40
 #   SBX_MAX_INFLIGHT        optional; 1-8, default 2: Execs one sandbox may have in flight
-#   SBX_MODES_ALLOWED       optional; default per-exec: the sandbox modes a user may pick, a comma list
-#                           of per-exec, lease and lease+processes (lease-mode spec §8.1). Lease mode
-#                           stays off (per-exec) until the live smoke and the security review's lease
-#                           section (README)
+#   SBX_MODES_ALLOWED       optional; default per-exec,lease: the sandbox modes a user may pick, a
+#                           comma list of per-exec, lease and lease+processes (lease-mode spec §8.1).
+#                           Level 1 is allowed since the security review's §6 sign-off (#844); a
+#                           sandbox is still per-exec unless its owner picks lease. per-exec alone
+#                           turns lease mode off; lease+processes stays off unless listed
 #   SBX_IDLE_CEILING_S      optional; 300-86400, default 1800: the longest lease idle timeout an owner
 #                           may set, in seconds. Also every worker bundle's SH_LEASE_IDLE_CEILING_S, so
 #                           the control plane and the workers clamp alike; at least 300, the worker's
@@ -74,6 +92,10 @@
 #   SBX_LEASE_CACHE_DROP_S  optional; 0-86400, default 30: how long a lease stays idle before its guest
 #                           drops its clean page cache (#974), in seconds; 0 turns the drop off. Every
 #                           worker bundle's SH_LEASE_CACHE_DROP_S; the control plane does not read it
+#   SBX_LEASE_CACHE_DROP_CEILING_S optional; 30-86400, default 1800: the longest page-cache drop delay
+#                           an owner may set (cacheDropS), in seconds. The control plane's
+#                           SH_SANDBOX_CACHE_DROP_CEILING_S and every worker bundle's
+#                           SH_LEASE_CACHE_DROP_CEILING_S, so both clamp alike
 #   SBX_EGRESS_CREDENTIALS  optional; unset, 0 or 1 (SBX0.2b, spec §4.3). 1 turns on user-scoped egress
 #                           credentials: the control plane's file store (a PVC) and credential routes,
 #                           a KEK and one bearer per KVM host in the Secret sbx-egress, and an egress
@@ -139,15 +161,17 @@
 #                           (template lifecycle spec §6.1); one bearer each in the Secret
 #                           sbx-template-hosts, and a host-agent bundle each
 #   SBX_WORKSPACE_IMAGE_MB  optional; default 2048 (microvm-worker's SH_WORKSPACE_IMAGE_MB)
-#   SBX_RELEASE_CONTROL     optional; unset, 0 or 1 (#338). 1 turns on the relay's control listener
-#                           (deploy/k8s/base/relay-release-control): the control plane releases an
-#                           ended sandbox's workspace on its worker at its delete and when the janitor's
-#                           sweep first sees it expired, and a deleted session's on combined, instead of
-#                           leaving it to the worker's idle reclaim. Its release-only bearer,
+#   SBX_RELEASE_CONTROL     optional; unset, 0 or 1 (#338). Unset or 1 (the default since #879) turns
+#                           on the relay's control listener (deploy/k8s/base/relay-release-control):
+#                           the control plane releases an ended sandbox's workspace on its worker at
+#                           its delete and when the janitor's sweep first sees it expired, and a
+#                           deleted session's on combined, instead of leaving it to the worker's idle
+#                           reclaim. The release also frees the run's standby VMs and their memory
+#                           booking at once, not at StandbyIdle (#879). Its release-only bearer,
 #                           MOCA_RELAY_RELEASE_TOKEN, is generated once and kept in the Secret
 #                           moca-relay-release, apart from every other Secret, and is in both pods'
-#                           hashes. Unset or 0: no Secret and no listener, and the relay, its hash,
-#                           Services and NetworkPolicies are as before. The control plane's
+#                           hashes. 0: no Secret and no listener, and the relay, its hash, Services
+#                           and NetworkPolicies are as before the listener. The control plane's
 #                           credentials volume names moca-relay-release as an optional source
 #                           (mounted only when the Secret exists) whatever the switch, a one-time
 #                           change that rolls the control plane with the release that brings it.
@@ -172,7 +196,9 @@
 #   SBX_JANITOR_WAIT_MINUTES optional; default max(60, SBX_TOKEN_TTL_MINUTES + 5): how long after a
 #                           sandbox ends the host janitor frees its workspace. Must exceed the token
 #                           lifetime plus the relay's 30 s leeway (spec §8.1, §8.3), and, when
-#                           SBX_MODES_ALLOWED names a lease mode, that plus SBX_IDLE_CEILING_S too
+#                           SBX_MODES_ALLOWED names a lease mode (the default), that plus
+#                           SBX_IDLE_CEILING_S too: left unset, it is raised to the first whole
+#                           minute past that bound (#844); set explicitly, a shorter one is refused
 #   SBX_API_CA_FILE         optional; a PEM CA the janitor trusts for the API Route, when that Route's
 #                           certificate (the router's default, say) is not publicly trusted
 #
@@ -314,9 +340,43 @@ validate() {
   [[ -z "${SBX_ADMIN_SUBJECTS:-}" || "$SBX_ADMIN_SUBJECTS" =~ $SUBJECTS_RE ]] ||
     die 'SBX_ADMIN_SUBJECTS must be comma-separated github:<numeric id> or oidc:<provider sub>, no spaces'
 
+  # ADR-0045 test users (SBX_TEST_USERS, SBX_TEST_USERS_ENROLLED). Sets TEST_USERS and
+  # TEST_USERS_ENROLLED. identity.ts caps the count (TEST_USERS_MAX=1000) and the control plane
+  # reads the enrollment flag as exactly 'true'; the shell refuses near-misses first, so a typo
+  # cannot enrol a thousand subjects and a dead flag cannot come up looking configured.
+  TEST_USERS="${SBX_TEST_USERS:-0}"
+  [[ "$TEST_USERS" =~ ^(0|[1-9][0-9]{0,2}|1000)$ ]] ||
+    die "SBX_TEST_USERS must be a whole number of users, 0-1000 (got '$TEST_USERS')"
+  case "${SBX_TEST_USERS_ENROLLED:-}" in
+    '') TEST_USERS_ENROLLED='' ;;
+    1) TEST_USERS_ENROLLED=1 ;;
+    *) die "SBX_TEST_USERS_ENROLLED must be unset or 1 (got '$SBX_TEST_USERS_ENROLLED')" ;;
+  esac
+  # The same refusal the control plane makes at boot (#1023): the flag without a count enrols a
+  # range nobody can log in as, a silently dead setting.
+  [[ -z "$TEST_USERS_ENROLLED" || "$TEST_USERS" -gt 0 ]] ||
+    die 'SBX_TEST_USERS_ENROLLED needs SBX_TEST_USERS: no test user could log in to use the sandboxes it enrols'
+  # The acknowledgement deploy/k8s/setup.sh asks for on --target ocp, the shared-cluster target:
+  # this installer's every target is one. A stale export in the env file would quietly keep a
+  # password-gated login path alive, so the switch names its own risk.
+  if [[ "$TEST_USERS" -gt 0 && "${SBX_TEST_USERS_ACK:-}" != 'i-know-this-is-not-for-production' ]]; then
+    die "SBX_TEST_USERS=$TEST_USERS: test users are a dev/test feature and this is a shared-cluster deployment. Re-run with SBX_TEST_USERS_ACK=i-know-this-is-not-for-production to confirm, or SBX_TEST_USERS= (or unset) to turn them off"
+  fi
+  # And the other direction, which the control plane also refuses at boot (sandboxProfileConfig):
+  # on the sandbox profile enrollment is the login gate, and SUBJECTS_RE below admits no test:<n>
+  # subjects, so a count nothing enrols installs a stack whose control plane crash-loops. Refuse it
+  # here, before anything applies, rather than report success and leave wait_ready to time out.
+  # After the acknowledgement: the risk gate speaks first, then the configuration it gates.
+  [[ "$TEST_USERS" -eq 0 || -n "$TEST_USERS_ENROLLED" ]] ||
+    die "SBX_TEST_USERS=$TEST_USERS needs SBX_TEST_USERS_ENROLLED=1: on the sandbox profile enrollment is the login gate, and the control plane refuses a count nothing enrols"
+  if [[ -n "$TEST_USERS_ENROLLED" ]]; then
+    log "WARNING: SBX_TEST_USERS_ENROLLED=1: test:1..test:$TEST_USERS may log in and use sandboxes (dev/test only, ADR-0045)"
+  fi
+
   : "${SBX_LIFETIME_DAYS:=7}" "${SBX_MAX_LIFETIME_DAYS:=30}" "${SBX_MAX_PER_SUBJECT:=3}" "${SBX_MAX_TOTAL:=40}" "${SBX_MAX_INFLIGHT:=2}"
   : "${SBX_WORKSPACE_IMAGE_MB:=2048}" "${SBX_TOKEN_TTL_MINUTES:=15}" "${SBX_RETENTION_DAYS:=14}"
-  : "${SBX_MODES_ALLOWED:=per-exec}" "${SBX_IDLE_CEILING_S:=1800}" "${SBX_LEASE_CACHE_DROP_S:=30}"
+  : "${SBX_MODES_ALLOWED:=per-exec,lease}" "${SBX_IDLE_CEILING_S:=1800}" "${SBX_LEASE_CACHE_DROP_S:=30}"
+  : "${SBX_LEASE_CACHE_DROP_CEILING_S:=1800}"
   [[ "$SBX_LIFETIME_DAYS" =~ ^([1-9]|[12][0-9]|30)$ ]] || die 'SBX_LIFETIME_DAYS must be a whole number of days, 1-30'
   [[ "$SBX_MAX_LIFETIME_DAYS" =~ ^([1-9]|[12][0-9]|30|off)$ ]] ||
     die 'SBX_MAX_LIFETIME_DAYS must be a whole number of days, 1-30, or off'
@@ -331,7 +391,7 @@ validate() {
   # The janitor frees a terminated sandbox's workspace only once its last token has expired: no Exec
   # outlives its token (spec §3.6), so the wait must exceed the lifetime plus the relay's 30 s
   # leeway (§8.1). The default keeps a margin at the longest lifetime (60 min -> 65 min).
-  local wait_default=$((SBX_TOKEN_TTL_MINUTES + 5))
+  local wait_default=$((SBX_TOKEN_TTL_MINUTES + 5)) wait_given="${SBX_JANITOR_WAIT_MINUTES:-}"
   ((wait_default >= 60)) || wait_default=60
   : "${SBX_JANITOR_WAIT_MINUTES:=$wait_default}"
   [[ "$SBX_JANITOR_WAIT_MINUTES" =~ $COUNT6_RE ]] ||
@@ -351,15 +411,26 @@ validate() {
   [[ "$SBX_IDLE_CEILING_S" =~ $COUNT6_RE ]] && ((SBX_IDLE_CEILING_S >= 300 && SBX_IDLE_CEILING_S <= 86400)) ||
     die "SBX_IDLE_CEILING_S must be a whole number of seconds, 300-86400 (a worker's ceiling must be at least its default idle timeout, 300 s)"
   # microvm-worker's own bounds (vmpool.MaxLeaseCacheDrop); no leading zero, so the bundle compares
-  # as a string in check_host_cache_drop.
+  # as a string in check_host_value.
   [[ "$SBX_LEASE_CACHE_DROP_S" =~ ^(0|[1-9][0-9]{0,4})$ ]] && ((SBX_LEASE_CACHE_DROP_S <= 86400)) ||
     die 'SBX_LEASE_CACHE_DROP_S must be a whole number of seconds, 0 (off) to 86400'
+  # The control plane's and microvm-worker's bounds alike: an owner's floor, 30 s, to a day.
+  [[ "$SBX_LEASE_CACHE_DROP_CEILING_S" =~ ^[1-9][0-9]{0,4}$ ]] &&
+    ((SBX_LEASE_CACHE_DROP_CEILING_S >= 30 && SBX_LEASE_CACHE_DROP_CEILING_S <= 86400)) ||
+    die 'SBX_LEASE_CACHE_DROP_CEILING_S must be a whole number of seconds, 30-86400'
   # A token minted just before a delete reaches the sandbox for its lifetime plus the relay's 30 s
   # leeway, and each Exec it sends restarts the lease's idle clock, so a lease can stay live that long
   # plus the idle timeout. The janitor must not free the workspace (and its lease state file) under
   # a lease still running: its wait must exceed all three (vmpool's retireLeaseState relies on it).
   if [[ "$SBX_MODES_ALLOWED" == *lease* ]]; then
     local lease_live_s=$((TOKEN_TTL_S + 30 + SBX_IDLE_CEILING_S))
+    # Left unset or empty, the wait is raised to outlast the lease rather than refused: lease is allowed by
+    # default (#844), so an upgrade that kept a longer token lifetime or ceiling must not stop here.
+    if [[ -z "$wait_given" ]] && ((JANITOR_AGE_S <= lease_live_s)); then
+      SBX_JANITOR_WAIT_MINUTES=$((lease_live_s / 60 + 1))
+      JANITOR_AGE_S=$((SBX_JANITOR_WAIT_MINUTES * 60))
+      log "SBX_JANITOR_WAIT_MINUTES unset or empty: $SBX_JANITOR_WAIT_MINUTES min, to outlast a lease (token lifetime + 30 s + SBX_IDLE_CEILING_S = $lease_live_s s); re-run install-host.sh --janitor on every host with the new bundle"
+    fi
     ((JANITOR_AGE_S > lease_live_s)) ||
       die "SBX_JANITOR_WAIT_MINUTES ($JANITOR_AGE_S s) must exceed the token lifetime plus the 30 s leeway plus SBX_IDLE_CEILING_S ($lease_live_s s) when a lease mode is allowed: the janitor would free a workspace under a lease that is still live; raise it to at least $((lease_live_s / 60 + 1)) minutes"
   fi
@@ -387,7 +458,7 @@ validate() {
   fi
   WORKSPACE_IDLE_H=$((longest_days * 24 + 48))
   ((WORKSPACE_IDLE_H * 3600 > longest_days * 86400)) || die 'SH_WORKSPACE_IDLE must exceed the longest sandbox lifetime'
-  # check_host_idle, check_host_ceiling and check_host_cache_drop run in preflight, once the live maximum is read.
+  # check_host_idle, check_host_ceiling and check_host_value run in preflight, once the live maximum is read.
 
   validate_templates
   validate_egress
@@ -414,6 +485,14 @@ validate_profile() {
   *) die 'SBX_PROFILE must be sandbox or combined' ;;
   esac
   COMBINED=1
+  # This installer keeps test users off the combined profile (its moca-settings carries a
+  # hardcoded SH_TEST_USERS=0): refuse the knobs rather than ignore them, the same reasoning as
+  # the oidc-only knobs above -- a silently ignored SBX_TEST_USERS would look like a deployment
+  # that has them.
+  # SBX_TEST_USERS_ENROLLED needs no refusal of its own here: a flag without a count is refused in
+  # validate() and a count needs the flag there, so only the count line can fire.
+  [[ "$TEST_USERS" == 0 ]] ||
+    die 'SBX_TEST_USERS is not supported with SBX_PROFILE=combined (this installer keeps test users off there); unset it'
   OVERLAY_REL=../../k8s/overlays/ocp-combined
   API_ROUTE='moca-api'
   [[ "${SBX_MOCA_HOST:-}" =~ $HOST_RE ]] || die 'SBX_MOCA_HOST is required with SBX_PROFILE=combined (the supervisor Route host)'
@@ -459,12 +538,12 @@ validate_store() {
   STORE_HOSTS_JSON="$(jq -nc '[$ARGS.positional[] | {id: .}]' --args $STORE_HOSTS)"
 }
 
-# SBX_RELEASE_CONTROL (#338). Sets RELEASE_ON.
+# SBX_RELEASE_CONTROL (#338): on unless 0 (#879). Sets RELEASE_ON.
 RELEASE_ON=''
 validate_release() {
   case "${SBX_RELEASE_CONTROL:-}" in
-    '' | 0) ;;
-    1) RELEASE_ON=1 ;;
+    0) ;;
+    '' | 1) RELEASE_ON=1 ;;
     *) die 'SBX_RELEASE_CONTROL must be unset, 0 or 1' ;;
   esac
 }
@@ -663,25 +742,26 @@ check_host_ceiling() {
   log "WARNING: SH_LEASE_IDLE_CEILING_S changes from${olds} to ${SBX_IDLE_CEILING_S} for worker(s)${changed}, and a running worker keeps its old ceiling until deploy/sbx/install-host.sh is re-run on its host with the new bundle"
 }
 
-# And the SH_LEASE_CACHE_DROP_S it was installed with (#1011): a stale value only changes when an idle
-# lease's guest drops its page cache, so a change is a warning, as for the ceiling. A bundle from
-# before the setting carries none, and install-host.sh gives such a worker 30 s, the worker's default.
-check_host_cache_drop() {
-  local env id old changed='' olds=''
+# And the SH_LEASE_CACHE_DROP_S and SH_LEASE_CACHE_DROP_CEILING_S it was installed with: a stale value
+# only changes when an idle lease's guest drops its page cache, so a change is a warning, as for the
+# ceiling. A bundle from before a setting carries none, and install-host.sh gives such a worker the
+# worker's default, `dflt`. check_host_value KEY NEW DEFAULT.
+check_host_value() {
+  local key="$1" new="$2" dflt="$3" env id old changed='' olds=''
   for env in "$GEN"/workers/*/worker.env; do
     [[ -f "$env" ]] || continue
     id="$(basename "$(dirname "$env")")"
     [[ " $SBX_WORKERS " == *" $id "* ]] || continue
-    old="$( (grep -E '^SH_LEASE_CACHE_DROP_S=' "$env" || true) | tail -1 | cut -d= -f2-)"
-    old="${old:-30}"
-    [[ "$old" != "$SBX_LEASE_CACHE_DROP_S" ]] || continue
+    old="$( (grep -E "^$key=" "$env" || true) | tail -1 | cut -d= -f2-)"
+    old="${old:-$dflt}"
+    [[ "$old" != "$new" ]] || continue
     changed+=" $id"
     [[ " $olds " == *" $old "* ]] || olds+=" $old"
     [[ " $HOSTS_TO_REINSTALL " == *" $id "* ]] || HOSTS_TO_REINSTALL+="${HOSTS_TO_REINSTALL:+ }$id"
   done
   [[ -n "$changed" ]] || return 0
-  REINSTALL_SETTINGS+="${REINSTALL_SETTINGS:+ and }SH_LEASE_CACHE_DROP_S"
-  log "WARNING: SH_LEASE_CACHE_DROP_S changes from${olds} to ${SBX_LEASE_CACHE_DROP_S} for worker(s)${changed}, and a running worker keeps its old value until deploy/sbx/install-host.sh is re-run on its host with the new bundle"
+  REINSTALL_SETTINGS+="${REINSTALL_SETTINGS:+ and }$key"
+  log "WARNING: $key changes from${olds} to ${new} for worker(s)${changed}, and a running worker keeps its old value until deploy/sbx/install-host.sh is re-run on its host with the new bundle"
 }
 
 # The rules of the control plane's parseTemplates (packages/control-plane/src/sandbox-config.ts),
@@ -726,7 +806,8 @@ preflight() {
   read_live_max
   check_host_idle
   check_host_ceiling
-  check_host_cache_drop
+  check_host_value SH_LEASE_CACHE_DROP_S "$SBX_LEASE_CACHE_DROP_S" 30
+  check_host_value SH_LEASE_CACHE_DROP_CEILING_S "$SBX_LEASE_CACHE_DROP_CEILING_S" 1800
   check_unknown_bundles
 }
 
@@ -1225,7 +1306,7 @@ apply_configmap() {
     --args "$@" | kc apply --server-side --force-conflicts --field-manager=sbx-setup -f - >/dev/null
 }
 
-# The relay control listener's bearer, moca-relay-release (SBX_RELEASE_CONTROL=1 only, #338):
+# The relay control listener's bearer, moca-relay-release (unless SBX_RELEASE_CONTROL=0, #338, #879):
 # MOCA_RELAY_RELEASE_TOKEN (rand_hex), generated once and kept, in a Secret of its own so it can
 # rotate (delete the key and re-run) without moving moca-mu1: it can only release, and only the
 # relay and the control plane mount it. It must differ from every other bearer either pod holds --
@@ -1263,6 +1344,36 @@ ensure_release_secret() {
   (
     export S_0="$tok"
     apply_secret moca-relay-release MOCA_RELAY_RELEASE_TOKEN
+  )
+}
+
+# The test users' shared secret, moca-test-users (ADR-0045; SBX_TEST_USERS > 0 only): one random
+# printable line, generated once and kept, like the janitor's token. A Secret of its own because the
+# control plane's credentials volume projects it as an OPTIONAL source (base/control-plane.yaml): an
+# absent file reads as unset, an empty key would crash-loop identity.ts at boot. Off, the Secret is
+# deleted, so the file is absent again -- exactly the shape the base's comment promises.
+ensure_test_users() {
+  if [[ "$TEST_USERS" == 0 ]]; then
+    if [[ -n "$(secret_json moca-test-users)" ]]; then
+      log 'deleting moca-test-users (SBX_TEST_USERS is 0 or unset)'
+      kc delete secret moca-test-users -n "$NS" >/dev/null
+    fi
+    return 0
+  fi
+  local json sec
+  json="$(secret_json moca-test-users)"
+  sec="$(json_value "$json" SH_TEST_USER_SECRET)"
+  if [[ -z "$sec" ]]; then
+    log 'generating the test-user secret (SH_TEST_USER_SECRET)'
+    sec="$(openssl rand -base64 48 | tr -d '\n')"
+  fi
+  # identity.ts TEST_USER_SECRET_MIN_CHARS is 16; 32+ printable, no space, is the janitor token's
+  # shape, and this secret guards a login the same way.
+  [[ "$sec" =~ ^[[:graph:]]{32,}$ ]] ||
+    die 'moca-test-users SH_TEST_USER_SECRET is not 32+ printable characters: delete the Secret and re-run (this rotates it)'
+  (
+    export S_0="$sec"
+    apply_secret moca-test-users SH_TEST_USER_SECRET
   )
 }
 
@@ -1306,15 +1417,25 @@ ensure_settings() {
   # the harness's public URL the supervisor Route serves; no operator key fallback, no tiers.
   [[ -z "$COMBINED" ]] || moca+=("SH_PUBLIC_HARNESS_URL=https://$SBX_MOCA_HOST" 'SH_ALLOW_OPERATOR_FALLBACK=false'
     'SH_SANDBOX_TIERS=' 'SH_SANDBOX_DEFAULT_TIER=' 'SH_MODEL_CATALOG_HOSTS=' 'SH_TEST_USERS=0')
+  # SBX0: the count mounts the test-login route (#1023) and bounds which test:<n> exists. Written
+  # only with test users on, so an off run is byte-identical to today's (the base's env ref for
+  # SH_TEST_USERS is optional; absent reads as 0 in the control plane) and a later off run's apply
+  # prunes the key again.
+  [[ -n "$COMBINED" || "$TEST_USERS" == 0 ]] || moca+=("SH_TEST_USERS=$TEST_USERS")
   sbx=("SH_ALLOWED_SUBJECTS=$SBX_ALLOWED_SUBJECTS" "SH_SANDBOX_TEMPLATES=$TEMPLATES_JSON"
     "SH_SANDBOX_EXEC_ENDPOINT=$SBX_EXEC_HOST:443" 'SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane'
     "SH_SANDBOX_LIFETIME_SECONDS=$LIFETIME_S")
+  # Absent with test users not enrolled: the control plane's default (off). apply_configmap's
+  # server-side apply removes the key on a re-run that turns enrollment off, so an off run is not
+  # sticky.
+  [[ -z "$TEST_USERS_ENROLLED" ]] || sbx+=("SH_SANDBOX_TEST_USERS_ENROLLED=true")
   # Absent with SBX_MAX_LIFETIME_DAYS=off: idle lifetimes stay off (the absolute lifetime).
   [[ -z "$MAX_LIFETIME_S" ]] || sbx+=("SH_SANDBOX_MAX_LIFETIME_SECONDS=$MAX_LIFETIME_S")
   sbx+=("SH_SANDBOX_TOKEN_TTL_SECONDS=$TOKEN_TTL_S"
     "SH_SANDBOX_RETENTION_SECONDS=$RETENTION_S" "SH_SANDBOX_MAX_PER_SUBJECT=$SBX_MAX_PER_SUBJECT"
     "SH_SANDBOX_MAX_TOTAL=$SBX_MAX_TOTAL" "SH_SANDBOX_MAX_INFLIGHT=$SBX_MAX_INFLIGHT"
-    "SH_SANDBOX_MODES_ALLOWED=$SBX_MODES_ALLOWED" "SH_SANDBOX_IDLE_CEILING_S=$SBX_IDLE_CEILING_S")
+    "SH_SANDBOX_MODES_ALLOWED=$SBX_MODES_ALLOWED" "SH_SANDBOX_IDLE_CEILING_S=$SBX_IDLE_CEILING_S"
+    "SH_SANDBOX_CACHE_DROP_CEILING_S=$SBX_LEASE_CACHE_DROP_CEILING_S")
   [[ -z "$ca" ]] || sbx+=("SH_SANDBOX_EXEC_CA=$ca")
   [[ -z "$STORE_ON" ]] || sbx+=("SH_TEMPLATE_HOSTS=$STORE_HOSTS_JSON")
   if [[ -n "$EGRESS_ON" ]]; then
@@ -1351,8 +1472,12 @@ ensure_settings() {
   # With the release listener on (#338), moca-relay-release goes into BOTH hashes, as both pods read
   # its token at boot: a rotated one rolls each, and moca-mu1's data (and so its line here) is
   # untouched. Off, neither hash has the line, so both are exactly as before.
+  # With test users on (ADR-0045), moca-test-users likewise: the control plane reads its shared
+  # secret once at start, so a rotated one (the Secret deleted and re-run) must roll it. Off, the
+  # line is absent, so a deployment that never had test users hashes exactly as before.
   mu1="$(secret_json moca-mu1 | jq -cS '.data // {}')"
-  egress='' hosts='' release=''
+  egress='' hosts='' release='' testusers=''
+  [[ "$TEST_USERS" == 0 ]] || testusers="$(secret_json moca-test-users | jq -cS '.data // {}')"
   [[ -z "$EGRESS_ON" ]] || egress="$(secret_json sbx-egress | jq -cS '.data // {}')"
   [[ -z "$STORE_ON" ]] || hosts="$(secret_json sbx-template-hosts | jq -cS '.data // {}')"
   [[ -z "$RELEASE_ON" ]] || release="$(secret_json moca-relay-release | jq -cS '.data // {}')"
@@ -1366,6 +1491,7 @@ ensure_settings() {
     [[ -z "$EGRESS_ON" ]] || printf '%s\n' "$egress"
     [[ -z "$STORE_ON" ]] || printf '%s\n' "$hosts"
     [[ -z "$RELEASE_ON" ]] || printf '%s\n' "$release"
+    [[ "$TEST_USERS" == 0 ]] || printf '%s\n' "$testusers"
   } | openssl dgst -sha256 -hex | awk '{print substr($NF, 1, 16)}')"
   [[ "$SETTINGS_HASH" =~ ^[0-9a-f]{16}$ ]] || die 'could not hash the settings (openssl dgst)'
   # The relay's env from sbx-settings, by key, as patch-relay.yaml names them.
@@ -1443,7 +1569,8 @@ write_overlay() {
     printf 'apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n'
     printf 'namespace: %s\nresources:\n  - %s\n' "$NS" "$OVERLAY_REL"
     # The combined overlay already holds the template store (and refuses egress, validate_profile).
-    if [[ -z "$COMBINED" && ( -n "$EGRESS_ON" || -n "$STORE_ON" ) ]] || [[ -n "$RELEASE_ON" ]]; then
+    if [[ -z "$COMBINED" && ( -n "$EGRESS_ON" || -n "$STORE_ON" ) ]] || [[ -n "$RELEASE_ON" ]] ||
+      [[ -n "$TEST_USERS_ENROLLED" ]]; then
       printf 'components:\n'
     fi
     if [[ -z "$COMBINED" ]] && [[ -n "$EGRESS_ON" || -n "$STORE_ON" ]]; then
@@ -1461,6 +1588,10 @@ write_overlay() {
     # The relay's control listener (#338), on either profile. It patches no projected source (every
     # overlay's credentials volume names moca-relay-release already), so its place in the list is free.
     [[ -z "$RELEASE_ON" ]] || printf '  - ../../k8s/base/relay-release-control\n'
+    # Test-user enrollment (#1018), sandbox only (validate_profile refuses the knobs on combined).
+    # The base already wires SH_TEST_USERS and the moca-test-users volume source, so this Component
+    # alone is what the flag needs.
+    [[ -z "$TEST_USERS_ENROLLED" ]] || printf '  - %s/test-users\n' "$OVERLAY_REL"
     printf 'patches:\n'
     printf '  - target: { kind: Route, name: moca-relay }\n    patch: |-\n      - { op: replace, path: /spec/host, value: %s }\n' "$SBX_ATTACH_HOST"
     printf '  - target: { kind: Route, name: sbx-exec }\n    patch: |-\n      - { op: replace, path: /spec/host, value: %s }\n' "$SBX_EXEC_HOST"
@@ -1585,8 +1716,9 @@ write_bundles() {
       # SH_WORKSPACE_IDLE: the maximum lifetime plus two days (idle-lifetime spec §6.2); install-host.sh takes it from here.
       # SH_LEASE_IDLE_CEILING_S: the control plane's SH_SANDBOX_IDLE_CEILING_S, so both clamp alike.
       # SH_LEASE_CACHE_DROP_S: SBX_LEASE_CACHE_DROP_S, the workers' alone (#1011).
-      printf 'RELAY_ADDR=%s:443\nRELAY_TLS=true\nSANDBOX_ID=%s\nSANDBOX_TOKEN=%s\nSH_WORKSPACE_IDLE=%sh\nSH_WORKSPACE_IMAGE_MB=%s\nSH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\n' \
-        "$SBX_ATTACH_HOST" "$id" "$tok" "$WORKSPACE_IDLE_H" "$SBX_WORKSPACE_IMAGE_MB" "$SBX_IDLE_CEILING_S" "$SBX_LEASE_CACHE_DROP_S" >"$d/worker.env"
+      # SH_LEASE_CACHE_DROP_CEILING_S: the control plane's SH_SANDBOX_CACHE_DROP_CEILING_S, likewise.
+      printf 'RELAY_ADDR=%s:443\nRELAY_TLS=true\nSANDBOX_ID=%s\nSANDBOX_TOKEN=%s\nSH_WORKSPACE_IDLE=%sh\nSH_WORKSPACE_IMAGE_MB=%s\nSH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\n' \
+        "$SBX_ATTACH_HOST" "$id" "$tok" "$WORKSPACE_IDLE_H" "$SBX_WORKSPACE_IMAGE_MB" "$SBX_IDLE_CEILING_S" "$SBX_LEASE_CACHE_DROP_S" "$SBX_LEASE_CACHE_DROP_CEILING_S" >"$d/worker.env"
       if [[ -f "$GEN/attach-ca.crt" ]]; then cp "$GEN/attach-ca.crt" "$d/relay-ca.crt"; else rm -f "$d/relay-ca.crt"; fi
     done
     chmod 700 "$GEN" "$GEN"/workers "$GEN"/workers/* 2>/dev/null || true
@@ -1710,6 +1842,7 @@ main() {
   ensure_egress_secrets
   ensure_store_secrets
   ensure_release_secret
+  ensure_test_users
   route_cert moca-relay-tls "$SBX_ATTACH_HOST" "${SBX_ATTACH_TLS_CERT:-}" "${SBX_ATTACH_TLS_KEY:-}" "$GEN/attach-ca.crt"
   route_cert sbx-exec-tls "$SBX_EXEC_HOST" "${SBX_EXEC_TLS_CERT:-}" "${SBX_EXEC_TLS_KEY:-}" "$GEN/exec-ca.crt"
   # Combined: the supervisor's passthrough Route (Moca Pi turns) terminates TLS in its sidecar.

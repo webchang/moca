@@ -2,8 +2,11 @@ import { mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { statusFor } from '../src/errors.js';
 import { HANDLERS } from '../src/handlers.js';
 import { ProvenanceStore, recordDigest, verifyExport } from '../src/provenance.js';
+import { FilePolicyStore } from '../src/template-policy-store.js';
+import { DEFAULT_POLICY, policyProblems } from '../src/template-policy.js';
 import { isLive } from '../src/sandbox-store.js';
 import { publicKeyFromBase64 } from '../src/token.js';
 import { verifySandboxToken, verifySetModeToken } from '../src/sandbox-token.js';
@@ -59,6 +62,7 @@ describe('sandbox handlers (SBX0 §5)', () => {
       labels: { project: 'p1' },
       mode: 'per-exec',
       idleTimeoutS: 0,
+      cacheDropS: 0,
       modeEpoch: 0,
       idleLifetimeS: 7 * 86_400,
     });
@@ -705,30 +709,30 @@ describe('sandbox handlers (SBX0 §5)', () => {
       expect(await d.sandboxes!.listByOwner(alice.sub, NOW)).toEqual([]);
     });
 
-    it('bounds the idle timeout to 30..SH_SANDBOX_IDLE_CEILING_S, on create and on PUT', async () => {
-      const d = sbxDeps();
-      const { id } = await create(d);
-      const c = (body: object) => create(d, alice, { template: 'default', ...body });
-      for (const idleTimeoutS of [29, 1801, 0, -1, 30.5, '60', null]) {
-        expect(await codeOf(() => c({ idleTimeoutS })), `create ${idleTimeoutS}`).toBe(
-          'invalid_request',
-        );
-        expect(
-          await codeOf(() => put(d, id, { mode: 'lease', idleTimeoutS })),
-          `put ${idleTimeoutS}`,
-        ).toBe('invalid_request');
-      }
-      // The bounds themselves are in range.
-      expect((await c({ idleTimeoutS: 30 })).idleTimeoutS).toBe(30);
-      expect((await put(d, id, { mode: 'lease', idleTimeoutS: 1800 })).status).toBe(200);
-      // Nothing refused raised the epoch: only the one accepted PUT did.
-      expect((await d.sandboxes!.get(id as string, NOW))!.modeEpoch).toBe(1);
-    });
+    // SH_SANDBOX_IDLE_CEILING_S and SH_SANDBOX_CACHE_DROP_CEILING_S are both 1800 in these deps.
+    for (const field of ['idleTimeoutS', 'cacheDropS'] as const) {
+      it(`bounds ${field} to 30..its ceiling, on create and on PUT`, async () => {
+        const d = sbxDeps();
+        const { id } = await create(d);
+        const c = (body: object) => create(d, alice, { template: 'default', ...body });
+        for (const v of [29, 1801, 0, -1, 30.5, '60', null]) {
+          expect(await codeOf(() => c({ [field]: v })), `create ${v}`).toBe('invalid_request');
+          expect(await codeOf(() => put(d, id, { mode: 'lease', [field]: v })), `put ${v}`).toBe(
+            'invalid_request',
+          );
+        }
+        // The bounds themselves are in range.
+        expect((await c({ [field]: 30 }))[field]).toBe(30);
+        expect((await put(d, id, { mode: 'lease', [field]: 1800 })).status).toBe(200);
+        // Nothing refused raised the epoch: only the one accepted PUT did.
+        expect((await d.sandboxes!.get(id as string, NOW))!.modeEpoch).toBe(1);
+      });
+    }
 
     it('raises the epoch on an owner PUT and returns the sandbox and a set-mode token', async () => {
       const d = sbxDeps();
       const { id } = await create(d, alice, { template: 'node22' });
-      const r = await put(d, id, { mode: 'lease', idleTimeoutS: 900 });
+      const r = await put(d, id, { mode: 'lease', idleTimeoutS: 900, cacheDropS: 120 });
       expect(r.status).toBe(200);
       const b = r.body as { sandbox: Record<string, unknown>; setModeToken: string };
       expect(b.sandbox).toMatchObject({
@@ -736,6 +740,7 @@ describe('sandbox handlers (SBX0 §5)', () => {
         state: 'ready',
         mode: 'lease',
         idleTimeoutS: 900,
+        cacheDropS: 120,
         modeEpoch: 1,
       });
       expect(Object.keys(b).sort()).toEqual(['sandbox', 'setModeToken']);
@@ -753,14 +758,26 @@ describe('sandbox handlers (SBX0 §5)', () => {
         idle_timeout_s: 900,
         exp: NOW + 300,
       });
-      // A second PUT, the same mode, raises it again; an omitted idle timeout is the worker's default.
+      // The set-mode token carries no cache drop: the worker takes it from each Exec.
+      expect(c).not.toHaveProperty('cache_drop_s');
+      const mint = async () =>
+        verifySandboxToken(
+          ((await HANDLERS.mintSandboxToken!(on(alice, id), d)).body as { token: string }).token,
+          keysOf(d),
+          { issuer: 'sbx-control-plane', now: NOW },
+        );
+      expect(await mint()).toMatchObject({ mode_epoch: 1, idle_timeout_s: 900, cache_drop_s: 120 });
+      // A second PUT, the same mode, raises it again; an omitted idle timeout or cache drop is the
+      // worker's.
       const again = (await put(d, id, { mode: 'lease' })).body as { sandbox: object };
-      expect(again.sandbox).toMatchObject({ modeEpoch: 2, idleTimeoutS: 0 });
+      expect(again.sandbox).toMatchObject({ modeEpoch: 2, idleTimeoutS: 0, cacheDropS: 0 });
       // Sandbox tokens minted from now on carry the record's mode.
-      const t = (await HANDLERS.mintSandboxToken!(on(alice, id), d)).body as { token: string };
-      expect(
-        verifySandboxToken(t.token, keysOf(d), { issuer: 'sbx-control-plane', now: NOW }),
-      ).toMatchObject({ mode: 'lease', mode_epoch: 2, idle_timeout_s: 0 });
+      expect(await mint()).toMatchObject({
+        mode: 'lease',
+        mode_epoch: 2,
+        idle_timeout_s: 0,
+        cache_drop_s: 0,
+      });
     });
 
     it('audits a mode change with who, the old mode, the new mode and the epoch', async () => {
@@ -807,7 +824,7 @@ describe('sandbox handlers (SBX0 §5)', () => {
       store.setMode = async (...a) => {
         if (!raced) {
           raced = true;
-          await setMode(id as string, 'lease', 0, NOW);
+          await setMode(id as string, 'lease', 0, 0, NOW);
         }
         return setMode(...a);
       };
@@ -905,6 +922,7 @@ describe('sandbox handlers (SBX0 §5)', () => {
             template: 'default',
             mode: 'lease',
             idleTimeoutS: 600,
+            cacheDropS: 120,
           });
           const n = narrowed(d, { modesAllowed: new Set(['per-exec']) });
           // A mint before the policy changed is untouched: lease at the create's epoch 1.
@@ -916,8 +934,11 @@ describe('sandbox handlers (SBX0 §5)', () => {
             first === 'sandbox token' ? await setModeToken(n, id) : await sandboxToken(n, id);
           // A raised epoch, not a same-epoch re-issue, which the worker would treat as a retry.
           for (const c of [a, b]) expect(c).toMatchObject({ mode: 'per-exec', mode_epoch: 2 });
+          // The owner's idle timeout and cache drop survive the policy's downgrade.
           expect(await d.sandboxes!.get(id as string, NOW)).toMatchObject({
             mode: 'per-exec',
+            idleTimeoutS: 600,
+            cacheDropS: 120,
             modeEpoch: 2,
           });
           // Audited once, as the policy's change rather than the owner's.
@@ -954,19 +975,21 @@ describe('sandbox handlers (SBX0 §5)', () => {
         expect(modeChanges(d)).toEqual([]);
       });
 
-      it('clamps the idle timeout claim to a lowered ceiling, changing neither the record nor the epoch', async () => {
+      it('clamps the idle timeout and cache drop claims to lowered ceilings, changing neither the record nor the epoch', async () => {
         const d = sbxDeps();
         const { id } = await create(d, alice, {
           template: 'default',
           mode: 'lease',
           idleTimeoutS: 1800,
+          cacheDropS: 1800,
         });
         const dflt = await create(d, alice, { template: 'default', mode: 'lease' });
-        const n = narrowed(d, { idleCeilingS: 600 });
+        const n = narrowed(d, { idleCeilingS: 600, cacheDropCeilingS: 300 });
         expect(await sandboxToken(n, id)).toMatchObject({
           mode: 'lease',
           mode_epoch: 1,
           idle_timeout_s: 600,
+          cache_drop_s: 300,
         });
         expect(await setModeToken(n, id)).toMatchObject({
           mode: 'lease',
@@ -974,9 +997,13 @@ describe('sandbox handlers (SBX0 §5)', () => {
           idle_timeout_s: 600,
         });
         // 0 is the worker's default, not a value above the ceiling.
-        expect(await sandboxToken(n, dflt.id)).toMatchObject({ idle_timeout_s: 0 });
+        expect(await sandboxToken(n, dflt.id)).toMatchObject({
+          idle_timeout_s: 0,
+          cache_drop_s: 0,
+        });
         expect(await d.sandboxes!.get(id as string, NOW)).toMatchObject({
           idleTimeoutS: 1800,
+          cacheDropS: 1800,
           modeEpoch: 1,
         });
         expect(modeChanges(d)).toEqual([]);
@@ -1157,5 +1184,97 @@ describe('every link of a sandbox is a record digest (template lifecycle §7.1)'
     expect(
       (await provenance.chain('template/default')).map((r) => [r.body.sandboxId, r.body.state]),
     ).toEqual([[id, 'created']]);
+  });
+});
+
+// #1066 step 4: the flag an operator sets to drain to 0 live sandboxes and restart without a create
+// landing just after the count. Stored in the policy, so setting it is an admin write with a
+// `policy` record, like a quota.
+describe('maintenance refuses new sandboxes, and nothing else', () => {
+  const withPolicy = (): TestDeps => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp-sbx-maint-'));
+    const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
+    return sbxDeps({ provenance, policy: new FilePolicyStore({ dir, provenance }) });
+  };
+  const setFlag = (d: TestDeps, on: boolean) =>
+    d.policy!.update((cur) => ({ ...cur, maintenance: on }), admin.sub);
+
+  it('refuses a create with 503 maintenance and a Retry-After, storing nothing', async () => {
+    const d = withPolicy();
+    await setFlag(d, true);
+    const e = (await create(d).catch((x: unknown) => x)) as {
+      code: string;
+      retryAfterS?: number;
+    };
+    expect(e.code).toBe('maintenance');
+    expect(statusFor('maintenance')).toBe(503);
+    expect(e.retryAfterS).toBe(30);
+    expect(await d.sandboxes!.listByOwner(alice.sub, NOW)).toEqual([]);
+  });
+
+  it('lets Execs, deletes and reads go on: a sandbox created before it keeps working', async () => {
+    const d = withPolicy();
+    const { id } = await create(d);
+    await setFlag(d, true);
+    // The token an Exec presents is still minted: maintenance never touches a live sandbox.
+    expect((await HANDLERS.mintSandboxToken!(on(alice, id), d)).status).toBe(200);
+    expect((await HANDLERS.getSandbox!(on(alice, id), d)).status).toBe(200);
+    expect((await HANDLERS.listSandboxes!(ctx({ principal: alice }), d)).status).toBe(200);
+    expect((await HANDLERS.deleteSandbox!(on(alice, id), d)).status).toBe(200);
+    expect(isLive((await d.sandboxes!.get(id as string, NOW))!, NOW)).toBe(false);
+  });
+
+  it('is off until an admin sets it, and creates again once it is cleared', async () => {
+    const d = withPolicy();
+    expect((await d.policy!.current()).policy.maintenance).toBeUndefined();
+    const first = await create(d);
+    await setFlag(d, true);
+    await setFlag(d, false);
+    const again = await create(d, alice, { template: 'node22' });
+    expect([first.id, again.id].every((x) => typeof x === 'string')).toBe(true);
+  });
+
+  it('a deployment that stores no policy is never in maintenance', async () => {
+    const d = sbxDeps();
+    expect(d.policy).toBeUndefined();
+    expect(typeof (await create(d)).id).toBe('string');
+  });
+
+  // The route an operator actually uses, end to end: the flag arrives in a `PUT /v1/policy` body,
+  // and it is cleared under the same compare-and-set as every other policy change.
+  it('is set and cleared through PUT /v1/policy, under the digest compare-and-set', async () => {
+    const d = withPolicy();
+    const base = (await d.policy!.current()).policy;
+    const put = (body: unknown, want?: string) =>
+      HANDLERS.putPolicy!(
+        ctx({
+          principal: admin,
+          body,
+          ...(want === undefined ? {} : { query: new URLSearchParams({ expect: want }) }),
+        }),
+        d,
+      );
+    const set = await put({ ...base, maintenance: true });
+    expect(set.status).toBe(200);
+    const e = (await create(d).catch((x: unknown) => x)) as { code: string; retryAfterS?: number };
+    expect(e.code).toBe('maintenance');
+    expect(e.retryAfterS).toBe(30);
+    // A stale digest writes nothing, so a clear built from a policy read before someone else's
+    // write cannot land unseen -- the flag is held until an admin writes the one they read.
+    const stale = (await put({ ...base, maintenance: false }, `sha256:${'0'.repeat(64)}`).catch(
+      (x: unknown) => x,
+    )) as { code: string };
+    expect(stale.code).toBe('policy_changed');
+    expect((await d.policy!.current()).policy.maintenance).toBe(true);
+    const digest = (set.body as { digest: string }).digest;
+    expect((await put({ ...base, maintenance: false }, digest)).status).toBe(200);
+    expect(typeof (await create(d)).id).toBe('string');
+  });
+
+  it('is true or false in the policy, and nothing else', () => {
+    expect(policyProblems({ ...DEFAULT_POLICY, maintenance: true })).toEqual([]);
+    expect(policyProblems({ ...DEFAULT_POLICY, maintenance: 'on' })).toContain(
+      'maintenance must be true or false',
+    );
   });
 });

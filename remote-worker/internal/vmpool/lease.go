@@ -800,15 +800,23 @@ func (p *pool) runLease(ctx, runCtx context.Context, rp *runPool, vm VM, e Exec,
 		Process:   e.Process,
 		Abort:     abort, // nil for a process kind
 		// Every lease request restarts the guest's idle page-cache drop (F1).
-		CacheDropAfterS: leaseCacheDropS(p.cfg.LeaseCacheDropAfter),
+		CacheDropAfterS: leaseCacheDropS(p.cfg.leaseCacheDrop(e)),
 	}
 	if e.Kind == ExecKindProcessStart {
 		c.MaxProcesses = p.cfg.LeaseMaxProcesses
 	}
+	mem := startVMMPeak(vm, vmmMemInterval)
 	res, runErr := vm.Run(execCtx, c, out)
 	if ph != nil {
 		ph.Run = p.clk.Now().Sub(t0)
 	}
+	// this Exec's host figures, not the lease VM's whole life -- so a lease's Execs each
+	// contribute one sample, the same unit the per-Exec path contributes.
+	p.counters.memPeaked(res.GuestPeakKB, mem.stampAndStop(ph))
+	if runErr != nil {
+		logConsoleTail(rp.key, vm, "lease_run")
+	}
+
 	if runErr == nil && res.Aborted {
 		// An aborted End answers the host's KindAbort and nothing else: one the host did
 		// not ask for is a guest off the protocol, failed as a guest error, never a success
@@ -1038,10 +1046,16 @@ func (p *pool) syncLeaseVictim(ctx context.Context, v *leaseVictim) {
 	if !v.sync {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, LeaseEndSyncTimeout)
+	ctx, cancel := context.WithCancelCause(ctx)
+	tm := p.clk.AfterFunc(LeaseEndSyncTimeout, func() { cancel(context.DeadlineExceeded) })
 	res, err := v.vm.Run(ctx, Command{Command: leaseEndSyncCommand, Lease: true,
 		TimeoutS: uint32(LeaseEndSyncTimeout / time.Second), CapBytes: OutputCapBytes}, discardingSink{})
-	cancel()
+	tm.Stop()
+	// The timers cancel rather than expire a deadline, so the log names a timeout's cause.
+	if cause := context.Cause(ctx); err != nil && errors.Is(cause, context.DeadlineExceeded) {
+		err = fmt.Errorf("%w (%w)", err, cause)
+	}
+	cancel(nil)
 	if err != nil || res.ExitCode != 0 || res.TeardownFailed {
 		log.Printf("vmpool: lease end sync workspace_key=%q vm=%s: exit %d, teardown_failed=%t, %v; destroying it anyway",
 			v.key, vmID(v.vm), res.ExitCode, res.TeardownFailed, err)
@@ -1056,7 +1070,8 @@ func (p *pool) syncLeaseVictim(ctx context.Context, v *leaseVictim) {
 // stuck where it cannot see the cancel (a vsock connect) ends with its VM before the
 // caller returns.
 func (p *pool) syncLeaseVictimsWithin(vs []*leaseVictim, bound time.Duration) (wait func()) {
-	ctx, cancel := context.WithTimeout(p.syncCtx, bound)
+	ctx, cancel := context.WithCancelCause(p.syncCtx)
+	tm := p.clk.AfterFunc(bound, func() { cancel(context.DeadlineExceeded) })
 	var wg sync.WaitGroup
 	for _, v := range vs {
 		if !v.sync {
@@ -1077,7 +1092,8 @@ func (p *pool) syncLeaseVictimsWithin(vs []*leaseVictim, bound time.Duration) (w
 	case <-done:
 	case <-ctx.Done():
 	}
-	cancel()
+	tm.Stop()
+	cancel(nil)
 	return func() { <-done }
 }
 

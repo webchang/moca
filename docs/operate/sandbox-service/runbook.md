@@ -107,6 +107,31 @@ running, and reattach when the relay comes back; Execs running through the old r
 setting (templates, subjects, quotas, lifetimes) rolls the control plane alone, and running Execs
 carry on.
 
+**Maintenance: stopping new work before a restart.** The policy's `maintenance` closes the window
+between reading 0 live sandboxes and restarting, in which a create lands. While it is set, a
+`POST /v1/sandboxes` and an activation (the activate route, and the lease a sandbox or session
+create takes on first use) are refused `503 maintenance` with `Retry-After: 30`; Execs, deletes,
+lease releases and every read go on, so nothing already running is disturbed. It is a policy
+change like any other: admin-only, recorded, and set with the compare-and-set `PUT /v1/policy`
+of [§5](#5-adding-updating-and-removing-a-template):
+
+```bash
+# On: $CP and $HDR as in §5. Clearing it is the same with `maintenance: false`.
+curl -fsS -H @"$HDR" "$CP/v1/policy" > policy.json
+jq '.policy + {maintenance: true}' policy.json > new-policy.json
+curl -sS -o put.json -w '%{http_code}\n' -X PUT -H @"$HDR" -H 'Content-Type: application/json' \
+  --data @new-policy.json "$CP/v1/policy?expect=$(jq -r .digest policy.json)"
+# Then drain: 0 live sandboxes, and the restart cannot race a create.
+curl -fsS -H @"$HDR" "$CP/v1/sandboxes?all=1" | jq '[.sandboxes[] | select(.state == "ready")] | length'
+```
+
+`mocactl sbx policy` prints `maintenance ON` while it is set — read it back there after turning it
+on, and again after clearing it, because nothing else expires the flag: a control-plane restart
+keeps it (it is stored with the policy), and a deployment with no policy store
+(`SH_PROVENANCE_DIR` unset, so no templates are stored) cannot hold it and is never in maintenance.
+It does not stop a template build: a build runs on its host, which a control-plane or relay restart
+does not touch.
+
 **The release listener's optional source.** From the release that adds `SBX_RELEASE_CONTROL`, the
 control plane's credentials volume names `moca-relay-release` as an optional source (mounted only
 when the Secret exists), with the switch on or off. The first `setup.sh` run of that release
@@ -179,7 +204,8 @@ the container's memory limit should raise `maxmemory` with it.
 says so, and `install-host.sh --janitor` with the new janitor bundle after a change to
 `SBX_JANITOR_WAIT_MINUTES`, `SBX_TOKEN_TTL_MINUTES` (its default wait follows the lifetime),
 `SBX_API_HOST` or `SBX_API_CA_FILE`. `status.sh --host` warns when a host's installed janitor wait
-no longer exceeds the token lifetime plus 30 s.
+no longer exceeds the token lifetime plus 30 s, or, when the policy allows a lease mode (the
+default), that plus `SBX_IDLE_CEILING_S`.
 
 **A worker installed before the jail path was keyed by a digest of the id** has its jail at
 `/srv/sbx/jail/<id>`; a reinstall moves it to `/srv/sbx/jail/j<12 hex of the id>`. Re-running
@@ -384,6 +410,8 @@ record). What an operator sets there:
   the repository allowlist, take `docker.io` out of `allowedRegistries` first:** an older image
   ignores `allowedRepositories`, so it would admit every Docker Hub repository.
 - **Quotas:** `quota`, and `quotaBySubject` for an override.
+- **Maintenance:** `maintenance`, which refuses new sandboxes and activations
+  ([§2](#2-upgrading)).
 - **What clients see of it:** `mocactl sbx policy`, `mocactl sbx quota` and `mocactl sbx hosts`;
   they create, follow and activate their templates with `mocactl sbx templates`
   ([Make your own templates](../../sandbox/how-to/templates.md)).
@@ -668,11 +696,15 @@ Uninstalling the last worker leaves the janitor. Remove it with
 
 ### The release listener
 
-With `SBX_RELEASE_CONTROL=1` the control plane does not leave an ended sandbox's workspace to the
-janitor's wait or the worker's idle reclaim: it asks the worker to release it, through the relay's
-control listener (`sandbox-relay-control`, port 9445, which a NetworkPolicy opens to the control
-plane alone). The worker frees the workspace's standby VMs and disk at once, or when its running
-Exec ends, and refuses new Execs on it. The control plane sends the release
+By default (`SBX_RELEASE_CONTROL` unset or `1`), the control plane does not leave an ended
+sandbox's workspace to the janitor's wait or the worker's idle reclaim. It asks the worker to
+release the workspace through the relay's control listener (`sandbox-relay-control`, port 9445,
+which a NetworkPolicy opens to the control plane alone). The worker frees the workspace's standby
+VMs at once, and its disk at once or when its running Exec ends. It then refuses new Execs on the
+workspace. Freeing the standbys returns their memory booking to the worker's budget at the delete,
+not `StandbyIdle` (90 s) later. Without the release, create-and-destroy churn faster than that
+fills the budget with the standbys of sandboxes that no longer exist, and new VM starts are
+refused `memory-budget` (#879). The control plane sends the release
 
 - at `DELETE /v1/sandboxes/{id}`, after the record is marked deleted;
 - from the janitor's `GET /v1/janitor/sandboxes`, for every ended sandbox the worker has not yet
@@ -699,7 +731,7 @@ kubectl patch secret moca-relay-release -n <namespace> --type=merge \
 deploy/sbx/setup.sh --env-file <env file>
 ```
 
-Turning `SBX_RELEASE_CONTROL` off again leaves `moca-relay-release`, the `sandbox-relay-control`
+Turning it off (`SBX_RELEASE_CONTROL=0`) after it was on leaves `moca-relay-release`, the `sandbox-relay-control`
 Service and its two NetworkPolicies in place, inert: nothing listens on 9445.
 
 ## 8. Status and the audit lines
@@ -753,9 +785,10 @@ host sample: {"sampler":"sample",…}
 journal, now; a `host sample error` line before it names each field it could not read. To read it:
 `… | sed -n 's/^host sample: //p' | jq .`.
 
-Pass `--token-ttl-seconds` the cluster's `token lifetime`, or set `SBX_STATUS_HOSTS="<host> …"` (ssh
+Pass `--token-ttl-seconds` the cluster's `token lifetime`, and `--idle-ceiling-seconds` its
+`SBX_IDLE_CEILING_S` when a lease mode is allowed. Or set `SBX_STATUS_HOSTS="<host> …"` (ssh
 targets whose user has passwordless sudo) in `<env file>`, and the cluster-side run reports each
-host too, with every line prefixed `host <host>`. The script is piped over ssh, so the host needs
+host too, passing both values itself, with every line prefixed `host <host>`. The script is piped over ssh, so the host needs
 no checkout for this.
 
 **Reading the audit lines yourself.** The relay writes one JSON line per sandbox Exec to stdout
@@ -976,6 +1009,24 @@ jq -c 'select(.sampler != "sample")' samples.ndjson   # the fields it could not 
 
 The worker's `wrk` is the relay's (step 3). `sudo <checkout>/deploy/sbx/status.sh --host` (§8) adds
 a view of now: the units' states, the janitor's last run and one sample.
+
+**5. Whether the guest itself died.** When an Exec or a resume fails, the worker logs the VM's
+guest console — the last 4 KiB of its serial port, which is where a kernel panic and a guest-agent
+fatal go (`vmpool: console`, `remote-worker/internal/vmpool/console.go`). One line per failure,
+with the sandbox's workspace key, the VM and the failing step (`reason=run`, `lease_run` or
+`resume`); the tail is quoted, so the guest's own newlines cannot split it. Nothing is logged when
+the console is silent, which it is for a healthy restored guest: it does not boot, and command
+output travels over vsock, not the serial port. So a line here means the guest was in trouble, and
+no line means it was not — a member's failed command with no console line failed somewhere else.
+Checked against the code:
+
+```bash
+ssh <host> "sudo journalctl -u sbx-worker@<wrk>.service --since '$FROM UTC' --until '$TO UTC' \
+  -o short-iso-precise --no-pager" | grep -F 'vmpool: console' | grep -F "$SBX"
+```
+
+The console carries no command text or output — the serial port cannot see them — but it does carry
+whatever the guest printed, so treat a tail as member data when attaching it to a ticket.
 
 **What is not stored.** No command text and no output is stored anywhere server-side. The relay's
 audit line has neither (`docs/notes/sandbox-security-review.md` §1.5 lists it as tested), unless the relay
@@ -1467,7 +1518,8 @@ reason), and 2 on a usage or settings error, before any sandbox is touched. On a
 step 6: step 3 runs a command that is silent for 5 minutes, and step 4 waits for a token to expire
 (one token lifetime plus the 30 s leeway). With step 6 it is closer to 70–90 minutes, because step 6
 waits out the host's own janitor wait (`setup.sh` keeps it at `max(60, SBX_TOKEN_TTL_MINUTES + 5)`
-minutes, so 65 min with 60-minute tokens). Step 8 adds about a minute where lease mode is allowed,
+minutes, raised past token lifetime + 30 s + `SBX_IDLE_CEILING_S` when a lease mode is allowed, so
+91 min with 60-minute tokens and the default ceiling). Step 8 adds about a minute where lease mode is allowed,
 and step 9 a few seconds where `lease+processes` is.
 
 | Variable                                                                 | Default                                      | What it is                                                                                                                                                                                                                                                                                                                                                             |
@@ -1501,19 +1553,20 @@ per run so two runs as the same user cannot revoke one another), the remote bran
 
 Step 8 (lease mode, [lease-mode spec](../../specs/2026-11-08-sbx-lease-mode-design.md) §13) also
 runs alone with only user A's login. It needs a deployment that allows `lease` and a template whose
-worker's snapshot advertises `lease-v1`. On the default deployment (`SBX_MODES_ALLOWED=per-exec`) the
-create is refused with 403 `mode_not_allowed`, and the step is a SKIP (`# SKIP lease not allowed`):
+worker's snapshot advertises `lease-v1`. The default list allows `lease` from v0.12.0. On a
+deployment that sets `SBX_MODES_ALLOWED=per-exec`, the create is refused with 403
+`mode_not_allowed`, and the step is a SKIP (`# SKIP lease not allowed`):
 
 ```bash
 SBX_LIVE_SMOKE=1 SBX_API_URL=https://<api host> SBX_SMOKE_HOME_A="$HOME" SBX_SMOKE_STEPS=8 \
   deploy/sbx/smoke.sh
 ```
 
-`SBX_MODES_ALLOWED` is deployment-wide: listing `lease` for the smoke lets every enrolled user create
-lease sandboxes. Until `docs/notes/sandbox-security-review.md` §6 is signed off, run step 8 on a test
-deployment, or list `lease` for the run only and set `SBX_MODES_ALLOWED` back afterwards (§2's
-re-run of `setup.sh`; the next token mint then moves any lease sandbox left to `per-exec`). The
-create is an upgrade, which `mocactl` takes only from a terminal, so the step runs it under `script`
+`SBX_MODES_ALLOWED` is deployment-wide. On a deployment that lists only `per-exec`, listing
+`lease` for the smoke lets every enrolled user create lease sandboxes. Run step 8 on a test
+deployment there, or list `lease` for the run only and set `SBX_MODES_ALLOWED` back afterwards
+(§2's re-run of `setup.sh`; the next token mint then moves any lease sandbox left to `per-exec`).
+The create is an upgrade, which `mocactl` takes only from a terminal, so the step runs it under `script`
 (util-linux `script -qec` on Linux, the BSD `script -q` on macOS), which must be on `PATH`.
 
 Step 9 (lease mode, level 2: tracked processes, [lease-mode spec](../../specs/2026-11-08-sbx-lease-mode-design.md)
@@ -1950,7 +2003,14 @@ complete.
   records, snapshot manifests).
 
 A record is written before its stream's head moves, so a crash leaves an orphan record, never a
-head naming a missing one. A record (`moca-provenance-record/1`) is `{schema, stream, seq, kind,
+head naming a missing one. The control plane rolls each head forward over such a record at its
+first read after a restart, and drops the leftover `heads/*.tmp`, so the crash loses nothing; it
+logs `provenance <stream>: rolled its head forward over N record(s)` when it does. What it will
+**not** do is pick a side: a fork already on disk (an orphan at a seq the chain also holds, from a
+restart before this existed) or two records claiming one place are left untouched and logged as
+`N record(s) no chain reaches` or `N records claim seq M`. Run
+`python3 deploy/sbx/template-onboarding/verify-provenance.py --store <SH_PROVENANCE_DIR>` on a copy
+to see both digests before deciding anything. A record (`moca-provenance-record/1`) is `{schema, stream, seq, kind,
 prev, at, subject, body}`: `prev` is the previous record's digest (null at `seq` 1), `at` is UTC in
 whole seconds, and `subject` is who wrote it: a subject, `policy` (an automatic decision),
 `host:<id>` or `janitor`.

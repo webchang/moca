@@ -105,16 +105,17 @@ type Spec struct {
 	// Dir is the directory the child starts in; empty means the worker's own. Never on the
 	// wire: WorkspaceRunner derives it from a validated WorkspaceKey (#408).
 	Dir string
-	// The lease fields, from Exec.mode, mode_epoch, idle_timeout_s and keepalive. The relay
-	// sets the first three from the caller's verified token. Mode is "" for per-exec (proto
-	// UNSPECIFIED or PER_EXEC), else "lease" or "lease+processes" (vmpool's Mode.String());
-	// a proto value the session does not know arrives as "unknown(<n>)", so a runner refuses
-	// it rather than reading it as per-exec. BashRunner ignores all four; vmpool.Runner
-	// forwards them to the pool.
-	Mode         string
-	ModeEpoch    uint64
-	IdleTimeoutS uint32
-	Keepalive    bool
+	// The lease fields, from Exec.mode, mode_epoch, idle_timeout_s, keepalive and
+	// cache_drop_after_s. The relay sets all but keepalive from the caller's verified token.
+	// Mode is "" for per-exec (proto UNSPECIFIED or PER_EXEC), else "lease" or
+	// "lease+processes" (vmpool's Mode.String()); a proto value the session does not know
+	// arrives as "unknown(<n>)", so a runner refuses it rather than reading it as per-exec.
+	// BashRunner ignores them all; vmpool.Runner forwards them to the pool.
+	Mode            string
+	ModeEpoch       uint64
+	IdleTimeoutS    uint32
+	Keepalive       bool
+	CacheDropAfterS uint32
 	// Kind is Exec.kind (plan 5): KindCommand ("") for a command, else one of the process
 	// kinds below, in the guest protocol's spelling. A proto value the session does not know
 	// arrives as "unknown(<n>)", so a runner refuses it (UnknownKind) rather than running it
@@ -381,7 +382,7 @@ func (b BashRunner) Run(ctx context.Context, s Spec, sink Sink) (code int32, err
 	// closed on every return path so a healthy exec never waits for nothing.
 	watchdogDone := make(chan struct{})
 	defer close(watchdogDone)
-	go watchDrain(runCtx, watchdogDone, &reads, drainGrace, drainCeiling, stdoutPipe, stderrPipe)
+	go watchDrain(runCtx, watchdogDone, &reads, drainGrace, drainCeiling, newRealDrainTimer, stdoutPipe, stderrPipe)
 
 	// StdoutPipe's contract: Wait closes the pipes, so all reads must finish first.
 	wg.Wait()
@@ -474,15 +475,16 @@ func emitBuffered(sink Sink, which pb.Stream, buf *bytes.Buffer) error {
 // throw away output the command really produced (#173 item 6). The ceiling is
 // what stops that reasoning from running forever — see drainCeiling.
 //
-// It is a package-level function rather than a closure inside Run so the two
-// behaviours can be tested directly, at millisecond timings, without a child
-// process: the end-to-end case needs a pipe holder outside the process group,
-// which is awkward on some platforms and slow on all of them.
+// It is a package-level function rather than a closure inside Run, with its timers
+// from newTimer, so the two behaviours can be tested directly, without a child
+// process or real time: the end-to-end case needs a pipe holder outside the process
+// group, which is awkward on some platforms and slow on all of them.
 func watchDrain(
 	runCtx context.Context,
 	done <-chan struct{},
 	reads *atomic.Uint64,
 	grace, ceiling time.Duration,
+	newTimer func(time.Duration) drainTimer,
 	closers ...io.Closer,
 ) {
 	select {
@@ -491,19 +493,19 @@ func watchDrain(
 		return // the exec finished on its own; nothing to bound
 	}
 
-	hard := time.NewTimer(ceiling)
-	defer hard.Stop()
-	quiet := time.NewTimer(grace)
-	defer quiet.Stop()
 	// Snapshot AFTER runCtx ended: only reads from here on count as progress.
 	last := reads.Load()
+	hard := newTimer(ceiling)
+	defer hard.Stop()
+	quiet := newTimer(grace)
+	defer quiet.Stop()
 	for {
 		select {
 		case <-done:
 			return
-		case <-hard.C:
+		case <-hard.C():
 			// Progress or not, this has held a pool slot long enough.
-		case <-quiet.C:
+		case <-quiet.C():
 			if cur := reads.Load(); cur != last {
 				last = cur
 				quiet.Reset(grace)
@@ -516,6 +518,19 @@ func watchDrain(
 		return
 	}
 }
+
+// drainTimer is the part of a *time.Timer watchDrain uses.
+type drainTimer interface {
+	C() <-chan time.Time
+	Reset(time.Duration) bool
+	Stop() bool
+}
+
+type realDrainTimer struct{ *time.Timer }
+
+func (t realDrainTimer) C() <-chan time.Time { return t.Timer.C }
+
+func newRealDrainTimer(d time.Duration) drainTimer { return realDrainTimer{time.NewTimer(d)} }
 
 // drain reads one pipe to exhaustion. Only SINK errors are returned: once the
 // process group is killed the pipes close, and surfacing that read error would
