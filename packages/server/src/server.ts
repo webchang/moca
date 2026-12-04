@@ -1174,6 +1174,23 @@ async function handleRunLeafParsed(
     return;
   }
   if (rejectInvalidConfigRef(body, res)) return;
+  // #459: an authenticated run takes its bundle from the credential exchange, not from the body.
+  // A leaf and a /v1/turn turn of one session share the overlay link `/workspace/leaves/<sid>/.sh-config`
+  // (leafConfigDir, repointed with `ln -sfn`), so two digests for one session repoint it under the
+  // other's feet. The exchange's value is the session's own; a body value that disagrees is REFUSED
+  // rather than silently dropped the way /v1/turn drops it, because resolvePromotedConfig is keyed by
+  // digest with no subject scoping -- naming someone else's digest is a cross-tenant read, and #222
+  // showed that silently running with the wrong config is the worse failure. Unauthenticated /runs is
+  // unchanged: it has no exchange to take a value from. `null` is absent here, as it is for
+  // configRefValid and the leaf -- only a value that NAMES a different bundle is a conflict, and
+  // configRefValid accepts any non-blank string, so the comparison trims: a padded copy-paste of the
+  // session's own digest is the same bundle, and the override below replaces it with the exact value.
+  const named = body.configRef !== undefined && body.configRef !== null;
+  if (auth && named && body.configRef.trim() !== auth.configRef) {
+    res.writeHead(400, JSON_HEADERS).end(JSON.stringify({ error: 'configRef_conflict' }));
+    return;
+  }
+  if (auth?.configRef) body = { ...body, configRef: auth.configRef };
   body = await resolveRunWorkload(body, auth, res);
   if (!body) return;
 
@@ -1317,10 +1334,12 @@ async function handleLeafStatus(url: URL, res: ServerResponse): Promise<void> {
 
 // Pre-rename wire paths kept as aliases (issue #37). The public execution route is now the
 // industry-standard "run" noun (`/runs`); the internal `runLeaf`/`LeafEnvelope` vocabulary is
-// unchanged. Aliases warn once per path and are removed in a later release.
+// unchanged. Aliases warn once per path and are removed in a later release. The warning names the
+// CANONICAL /v1 route, not the unversioned alias of it: a caller migrating off a path that will be
+// removed should land on the one new features are added to (#508).
 const DEPRECATED_ROUTE_ALIASES: Record<string, string> = {
-  '/run-leaf': '/runs',
-  '/run-leaf/status': '/runs/status',
+  '/run-leaf': '/v1/runs',
+  '/run-leaf/status': '/v1/runs/status',
 };
 const warnedDeprecatedRoutes = new Set<string>();
 function warnDeprecatedRoute(oldPath: string): void {
@@ -1354,10 +1373,13 @@ export function handler(req: IncomingMessage, res: ServerResponse): void {
     return;
   }
 
-  // Run-status endpoint: canonical `/runs/status`, plus the deprecated `/run-leaf/status` alias.
+  // Run-status endpoint: canonical `/v1/runs/status` (#508), the supported unversioned
+  // `/runs/status`, and the deprecated `/run-leaf/status`. Prefix matches: all three take a query.
   if (
     req.method === 'GET' &&
-    (url.startsWith('/runs/status') || url.startsWith('/run-leaf/status'))
+    (url.startsWith('/v1/runs/status') ||
+      url.startsWith('/runs/status') ||
+      url.startsWith('/run-leaf/status'))
   ) {
     if (url.startsWith('/run-leaf/status')) warnDeprecatedRoute('/run-leaf/status');
     // The authorization check runs inside an async function whose promise is caught, like every

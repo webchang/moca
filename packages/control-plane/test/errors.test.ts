@@ -34,6 +34,8 @@ const EXPECTED: Record<CpErrorCode, number> = {
   sandbox_not_found: 404,
   sandbox_terminated: 409,
   name_conflict: 409,
+  idempotency_conflict: 409,
+  idempotency_in_flight: 409,
   quota_exceeded: 429,
   unknown_template: 400,
   template_not_found: 404,
@@ -88,6 +90,7 @@ const EXPECTED: Record<CpErrorCode, number> = {
   // 503 with a Retry-After: the deployment is in maintenance, so a new sandbox and a new activation
   // are refused while an operator drains to 0 and restarts (#1066); a retry is the only move.
   maintenance: 503,
+  server_busy: 503,
   redis_unavailable: 503,
   internal_error: 500,
 };

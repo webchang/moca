@@ -8,6 +8,7 @@ that shipped it ("The data plane's twin … goes to"):
 
 | `harness-openapi.yaml` | Shipped with                   |
 | ---------------------- | ------------------------------ |
+| 1.10.0                 | [1.42.0](#1420)                |
 | 1.9.0                  | [1.38.0](#1380)                |
 | 1.8.0                  | [1.36.0](#1360)                |
 | 1.7.0                  | [1.31.0](#1310)                |
@@ -18,6 +19,41 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.2.0                  | [1.16.0](#1160)                |
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
+
+## 1.42.0
+
+`POST /v1/sandboxes` accepts an optional `Idempotency-Key` header
+([#1094](https://github.com/rossoctl/moca/issues/1094)). Additive:
+
+- Clients may send `Idempotency-Key` (1–255 ASCII characters matching `[A-Za-z0-9._:-]`) on
+  `POST /v1/sandboxes`. Replaying a completed create for the same subject and request payload
+  within 24 hours returns `201` with the original `Sandbox` and `Idempotency-Replayed: true`
+  without creating a duplicate sandbox or consuming a second quota slot.
+- Reusing an `Idempotency-Key` with a different payload answers `409 idempotency_conflict`;
+  concurrent duplicate requests while the first create is still in flight answer
+  `409 idempotency_in_flight` with `Retry-After: 1` for as long as that create runs, however long
+  it queues. If the control plane serving it dies mid-request, the key is free again within 60
+  seconds, so a retry after that creates.
+- A key whose sandbox has since been deleted or has expired answers `409 idempotency_conflict`
+  rather than replaying it; the client sends the create with a new key. During maintenance a retry
+  answers `503 maintenance`, as every create does, replay included.
+
+The data plane's twin, [harness-openapi.yaml](harness-openapi.yaml), goes to 1.10.0: the whole
+client surface is under `/v1` ([#508](https://github.com/rossoctl/moca/issues/508)). Additive:
+
+- `GET /v1/runs/status` is the canonical run-status route. `GET /runs/status`, the pre-`/v1` path,
+  stays as a supported, frozen alias with no removal date (decision 3) — the same handler, so the
+  same auth, parameters and responses. Nothing had to migrate.
+
+## 1.41.0
+
+The control plane bounds concurrent `POST /v1/sandboxes` requests per replica
+([#1094](https://github.com/rossoctl/moca/issues/1094)). Additive:
+
+- `Error.error` gains `server_busy` (HTTP 503 with `Retry-After`).
+- `POST /v1/sandboxes` answers `503 server_busy` with `Retry-After: 1` when in-flight
+  creations reach `SH_SANDBOX_MAX_CONCURRENT_CREATES` (default 16) instead of queueing unboundedly
+  in memory.
 
 ## 1.40.0
 
