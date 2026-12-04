@@ -313,6 +313,7 @@ func leaseConfig(get func(string) string, cfg *vmpool.Config) error {
 	}
 	seconds("SH_LEASE_IDLE_DEFAULT_S", &cfg.LeaseIdleDefault)
 	seconds("SH_LEASE_IDLE_CEILING_S", &cfg.LeaseIdleCeiling)
+	seconds("SH_LEASE_CACHE_DROP_CEILING_S", &cfg.LeaseCacheDropCeiling)
 	seconds("SH_LEASE_MAX_DURATION_S", &cfg.LeaseMaxDuration)
 	seconds("SH_LEASE_MAX_DURATION_L2_S", &cfg.LeaseMaxDurationProcesses)
 	seconds("SH_LEASE_GRACE_S", &cfg.LeaseGraceLimit)
@@ -377,10 +378,10 @@ func leaseBanner(cfg vmpool.Config) string {
 		drop = c.LeaseCacheDropAfter.String()
 	}
 	return fmt.Sprintf("lease=on lease_idle=%s/%s lease_max=%s/%s lease_grace=%s lease_start=%dMiB "+
-		"lease_headroom=%s lease_pagecache=%dMiB lease_reclaim_free=%dMiB lease_cache_drop=%s",
+		"lease_headroom=%s lease_pagecache=%dMiB lease_reclaim_free=%dMiB lease_cache_drop=%s/%s",
 		c.LeaseIdleDefault, c.LeaseIdleCeiling, c.LeaseMaxDuration, c.LeaseMaxDurationProcesses,
 		c.LeaseGraceLimit, c.LeaseStartBytes>>20, strconv.FormatFloat(c.LeaseHeadroom, 'g', -1, 64),
-		c.LeasePageCacheBytes>>20, c.LeaseReclaimFreeBytes>>20, drop)
+		c.LeasePageCacheBytes>>20, c.LeaseReclaimFreeBytes>>20, drop, c.LeaseCacheDropCeiling)
 }
 
 // balloonWarning is the start-up warning for a lease-v1 snapshot built without the
@@ -736,6 +737,17 @@ type diagStats struct {
 	LeaseExecuting      int               `json:"leaseExecuting,omitempty"`
 	LeaseCommittedBytes int64             `json:"leaseCommittedBytes,omitempty"`
 	LeaseEnds           map[string]uint64 `json:"leaseEnds,omitempty"`
+	// Per-build memory peaks (#1064), omitempty for the same reason as the lease fields: a
+	// worker whose launcher measures neither figure serves exactly the /stats it served
+	// before. A worker serves one template build, so these ARE that build's figures.
+	// The sample counts are part of the reading, not decoration -- a p95 over 3 Execs and
+	// one over 30,000 are different claims, and 0 samples means not measured.
+	GuestPeakMaxKB     int64  `json:"guestPeakMaxKB,omitempty"`
+	GuestPeakP95KB     int64  `json:"guestPeakP95KB,omitempty"`
+	GuestPeakSamples   uint64 `json:"guestPeakSamples,omitempty"`
+	PrivDirtyPeakMaxKB int64  `json:"privDirtyPeakMaxKB,omitempty"`
+	PrivDirtyPeakP95KB int64  `json:"privDirtyPeakP95KB,omitempty"`
+	PrivDirtySamples   uint64 `json:"privDirtySamples,omitempty"`
 	// The relay session's own counters (#705), apart from the pool's: refusals at the
 	// connection's admission limit (MaxConcurrent running + session.QueueCap queued) left no
 	// trace before, so a density run could hit that cap without any figure naming it.
@@ -782,6 +794,12 @@ func toDiagStats(st vmpool.Stats, maxConcurrent int) diagStats {
 		LeaseVMs:              st.LeaseVMs,
 		LeaseExecuting:        st.LeaseExecuting,
 		LeaseCommittedBytes:   st.LeaseCommittedBytes,
+		GuestPeakMaxKB:        st.GuestPeakMaxKB,
+		GuestPeakP95KB:        st.GuestPeakP95KB,
+		GuestPeakSamples:      st.GuestPeakSamples,
+		PrivDirtyPeakMaxKB:    st.PrivDirtyPeakMaxKB,
+		PrivDirtyPeakP95KB:    st.PrivDirtyPeakP95KB,
+		PrivDirtySamples:      st.PrivDirtySamples,
 	}
 	if len(st.LeaseEnds) > 0 {
 		out.LeaseEnds = make(map[string]uint64, len(st.LeaseEnds))

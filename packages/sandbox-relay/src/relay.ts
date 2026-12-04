@@ -97,6 +97,15 @@ export interface RelayDeps {
   verifyAttach?: AttachVerifier;
   /** Detach marks; main.ts wires them to the record store's client. */
   detach?: DetachMarks;
+  /**
+   * Re-write each attached session's presence record this often once it has landed, so a Redis that
+   * lost its data gets them back without a reconnect (#1105). main.ts sets PRESENCE_REFRESH_MS;
+   * absent, a landed record is written once, as before. Each session takes its own interval once,
+   * between PRESENCE_REFRESH_JITTER below this and this. A positive whole number of ms below
+   * setTimeout's ceiling, or createRelay throws: 0 or a value past the ceiling would fire at once,
+   * a put on every turn.
+   */
+  presenceRefreshMs?: number;
   /** Defaults to the global timers. */
   timers?: RelayTimers;
   /**
@@ -104,6 +113,8 @@ export interface RelayDeps {
    * is monotonic: a wall clock stepped back must not hold keepalives off. Tests set one.
    */
   now?: () => number;
+  /** In [0, 1): picks each session's refresh jitter. Defaults to Math.random; tests set one. */
+  random?: () => number;
 }
 
 /**
@@ -112,6 +123,16 @@ export interface RelayDeps {
  * the worker does not already know: they are answered OK and not written.
  */
 export const LEASE_KEEPALIVE_COALESCE_MS = 1_000;
+
+/**
+ * How long drain waits for the Execs already in flight before it tears their workers down (#1066,
+ * step 3). A teardown fails them with `worker disconnected`, and a client rightly does not retry a
+ * command that may already have run, so a restart used to lose whatever was running; with the wait,
+ * a short command finishes and answers. New Execs are refused for the whole wait, so it only
+ * shrinks. Well under main.ts's SHUTDOWN_DEADLINE_MS, which bounds the whole stop: the record
+ * removes and the stream ends still come after this.
+ */
+export const EXEC_DRAIN_GRACE_MS = 5_000;
 
 interface Parked {
   stream: AttachStream;
@@ -150,6 +171,23 @@ interface PendingRelease {
 /** Presence-put backoff: 250 ms, doubling, capped at 10 s, with no attempt limit (#423, Task 16b). */
 const PRESENCE_RETRY_BASE_MS = 250;
 const PRESENCE_RETRY_MAX_MS = 10_000;
+
+/**
+ * How often a landed presence record is written again, for as long as its session stays attached
+ * (#1105). A Redis that comes back empty -- restarted without its data, rescheduled without its
+ * volume, or FLUSHALLed -- under a running relay used to lose every attached sandbox's record until
+ * that sandbox reconnected, which an idle stream never does: the supervisor leased nothing meanwhile.
+ * The put is an idempotent hSet of the same record, so a refresh changes nothing while Redis holds it.
+ * Wired by main.ts as RelayDeps.presenceRefreshMs.
+ */
+export const PRESENCE_REFRESH_MS = 30_000;
+
+/**
+ * The share of the refresh interval a session may take off it, picked once per session. Sandboxes
+ * that attach together (setup.sh applies a workload's whole set at once) would otherwise refresh
+ * together, a burst of hSets on every period. Only ever shorter, so the interval stays an upper bound.
+ */
+const PRESENCE_REFRESH_JITTER = 0.1;
 
 /**
  * A sandbox id shaped like a workload sandbox's, `w-<32 hex>-<n>` (spec §4.2). With attach keys
@@ -275,12 +313,15 @@ export interface Relay {
    */
   routeKeepalive(sandboxId: string, workspaceKey: string): void;
   /**
-   * Graceful stop (#453): refuse every later Hello, run each parked session's teardown and await
-   * its record remove and detach mark, then end its stream. A relay stopped without this leaves
-   * stale records that turns lease until the worker reattaches, failing inside the turn with `no
-   * live worker` instead of answering 503 pending. Never rejects: store failures are logged.
+   * Graceful stop (#453): refuse every later Hello and every later Exec, wait up to `graceMs` for
+   * the Execs already in flight to end (#1066, step 3), then run each parked session's teardown and
+   * await its record remove and detach mark, then end its stream. A relay stopped without this
+   * leaves stale records that turns lease until the worker reattaches, failing inside the turn with
+   * `no live worker` instead of answering 503 pending. Never rejects: store failures are logged.
+   *
+   * `graceMs` defaults to EXEC_DRAIN_GRACE_MS; 0 tears down at once, as before the wait existed.
    */
-  drain(): Promise<void>;
+  drain(graceMs?: number): Promise<void>;
 }
 
 function bearer(md?: { get: (k: string) => string[] }): string | undefined {
@@ -292,7 +333,22 @@ export function createRelay(deps: RelayDeps): Relay {
   const sessions = new Map<string, Parked>();
   const timers = deps.timers ?? defaultTimers;
   const now = deps.now ?? (() => performance.now());
+  const random = deps.random ?? Math.random;
+  const refreshMs = deps.presenceRefreshMs;
+  if (
+    refreshMs !== undefined &&
+    !(Number.isInteger(refreshMs) && refreshMs > 0 && refreshMs <= MAX_TIMER_MS)
+  ) {
+    throw new RangeError(
+      `presenceRefreshMs must be a whole number of ms in 1..${MAX_TIMER_MS}, got ${refreshMs}`,
+    );
+  }
   let draining = false;
+  // Execs with a sink registered, over every session: what drain waits for. A counter, not a sum
+  // over the session map, because teardown drops a session while its generators are still returning.
+  let inflight = 0;
+  // Set only while drain waits for those Execs; called when the last one ends.
+  let execsEnded: (() => void) | undefined;
   // One ctl_id space for the whole relay, so an id is never reused while any call could hold it.
   let nextCtlId = 0;
   // Every attach stream still open, parked or not. A stream connected but not yet parked (its Hello
@@ -304,7 +360,8 @@ export function createRelay(deps: RelayDeps): Relay {
   }
 
   /**
-   * Write presence for `session`, retrying until it lands or that session is torn down.
+   * Write presence for `session`, retrying until it lands or that session is torn down, then write it
+   * again about every `deps.presenceRefreshMs` (when set) until teardown, so a Redis that lost its data gets it back (#1105).
    *
    * One put used to be the whole story, so a Redis that was not reachable at attach time -- on
    * Kubernetes, where setup.sh applies every workload at once, Redis routinely comes up after the
@@ -321,12 +378,18 @@ export function createRelay(deps: RelayDeps): Relay {
    * before the remove: both go through RedisRecordStore's one client (a re-arm reconnects that client,
    * it never builds a second one), whose command queue is FIFO, so the hSet is queued ahead of the
    * hDel. If the put is still waiting on a reconnect, the remove waits on the same connect promise
-   * and is issued after it.
+   * and is issued after it. A refresh is the same attempt on a longer timer, so all of this holds for
+   * it too; a refresh that fails falls back to the retry backoff from its base.
    */
   function putPresence(id: string, session: Parked, rec: SandboxRecord): void {
     let delay = PRESENCE_RETRY_BASE_MS;
     let failures = 0;
     let handle: unknown;
+    // Chosen once, so this session keeps its place in the period.
+    const refresh =
+      refreshMs === undefined
+        ? undefined
+        : Math.max(1, Math.round(refreshMs * (1 - PRESENCE_REFRESH_JITTER * random())));
     const live = () => sessions.get(id) === session;
     const attempt = () => {
       handle = undefined;
@@ -334,9 +397,13 @@ export function createRelay(deps: RelayDeps): Relay {
       // A synchronous throw from a store is a failed attempt too, not an escape from the retry.
       new Promise<void>((resolve) => resolve(deps.records.put(rec))).then(
         () => {
-          if (failures > 0 && live()) {
+          if (!live()) return;
+          if (failures > 0) {
             console.log(`presence put for ${id} landed after ${failures} failed attempt(s)`);
           }
+          failures = 0;
+          delay = PRESENCE_RETRY_BASE_MS;
+          if (refresh !== undefined) handle = timers.setTimeout(attempt, refresh);
         },
         (e: unknown) => {
           if (!live()) return;
@@ -550,6 +617,9 @@ export function createRelay(deps: RelayDeps): Relay {
     opts: { workload?: string } = {},
   ): AsyncGenerator<ExecEvent> {
     const reqId = exec.reqId;
+    // Refused before a frame is written, so this Exec never ran and its caller may retry it on the
+    // successor relay -- unlike the `worker disconnected` a teardown hands one already in flight.
+    if (draining) throw statusError(status.UNAVAILABLE, 'sandbox-relay is draining; retry');
     const parked = sessions.get(sandboxId);
     if (!parked) throw new Error(`no live worker for sandbox '${sandboxId}'`);
     if (deps.verifyAttach) {
@@ -591,6 +661,7 @@ export function createRelay(deps: RelayDeps): Relay {
       if (ev.end || ev.error) done = true;
       notify?.();
     });
+    inflight += 1;
 
     parked.stream.write({ exec } as ServerFrame);
 
@@ -606,6 +677,8 @@ export function createRelay(deps: RelayDeps): Relay {
       }
     } finally {
       parked.sinks.delete(reqId);
+      inflight -= 1;
+      if (inflight === 0) execsEnded?.();
     }
   }
 
@@ -784,8 +857,26 @@ export function createRelay(deps: RelayDeps): Relay {
     return workloadMismatch(`${what} not permitted: sandbox '${sandboxId}' belongs to a workload`);
   }
 
-  async function drain(): Promise<void> {
+  async function drain(graceMs = EXEC_DRAIN_GRACE_MS): Promise<void> {
     draining = true;
+    // The Execs already in flight first: `draining` refuses new ones from here on, so this waits on
+    // a set that only shrinks, and a stream that dies meanwhile ends its own Execs through teardown.
+    if (inflight > 0 && graceMs > 0) {
+      await new Promise<void>((resolve) => {
+        const handle = timers.setTimeout(() => {
+          execsEnded = undefined;
+          console.error(
+            `drain: ${inflight} exec(s) still in flight after ${graceMs} ms; ending them`,
+          );
+          resolve();
+        }, graceMs);
+        execsEnded = () => {
+          execsEnded = undefined;
+          timers.clearTimeout(handle);
+          resolve();
+        };
+      });
+    }
     const parked = [...sessions.values()];
     const parkedStreams = new Set(parked.map((p) => p.stream));
     // Unparked streams have no record to remove, so they end at once.

@@ -164,14 +164,16 @@ describe('the sandbox profile config (SBX0 §4.1, §5)', () => {
       tokenTtlS: 900,
       maxPerSubject: 3,
       maxTotal: 40,
+      maxConcurrentCreates: 16,
       issuer: 'sbx-control-plane',
       execEndpoint: 'sbx-exec.apps.example.invalid:443',
     });
     expect(c.sandbox!.templates.map((t) => t.worker)).toEqual(['sbx_default', 'sbx_node22']);
-    // Lease-mode policy (lease-mode spec §8.1, ruling R20): every lease mode stays off unless an
-    // operator lists it, until the §11 lease section of the security review.
-    expect([...c.sandbox!.modesAllowed].sort()).toEqual(['per-exec']);
+    // Lease-mode policy (lease-mode spec §8.1): level 1 is allowed by default since the security
+    // review's §6 sign-off (#844); level 2 stays off unless an operator lists it.
+    expect([...c.sandbox!.modesAllowed].sort()).toEqual(['lease', 'per-exec']);
     expect(c.sandbox!.idleCeilingS).toBe(1800);
+    expect(c.sandbox!.cacheDropCeilingS).toBe(1800);
   });
 
   it('defaults the maximum idle lifetime to the default lifetime, so an unset key offers nothing longer', () => {
@@ -224,8 +226,8 @@ describe('the sandbox profile config (SBX0 §4.1, §5)', () => {
     ]);
     expect(modes('per-exec')).toEqual(['per-exec']);
     expect(modes('lease,lease')).toEqual(['lease']);
-    expect(modes('')).toEqual(['per-exec']);
-    expect(modes(undefined)).toEqual(['per-exec']);
+    expect(modes('')).toEqual(['lease', 'per-exec']);
+    expect(modes(undefined)).toEqual(['lease', 'per-exec']);
   });
 
   it('refuses an unknown or empty mode list at boot, without echoing it', () => {
@@ -252,6 +254,21 @@ describe('the sandbox profile config (SBX0 §4.1, §5)', () => {
     for (const v of ['1', '29']) {
       expect(() => configFromEnv(env({ SH_SANDBOX_IDLE_CEILING_S: v })), v).toThrow(
         /^SH_SANDBOX_IDLE_CEILING_S must be at least 30/,
+      );
+    }
+  });
+
+  it('bounds SH_SANDBOX_CACHE_DROP_CEILING_S to the 30 s floor of an owner cache drop and a day', () => {
+    const ceil = (v: string) =>
+      configFromEnv(env({ SH_SANDBOX_CACHE_DROP_CEILING_S: v })).sandbox!.cacheDropCeilingS;
+    expect(ceil('30')).toBe(30);
+    expect(ceil('86400')).toBe(86_400);
+    for (const v of ['29', '86401']) {
+      expect(() => ceil(v), v).toThrow(/^SH_SANDBOX_CACHE_DROP_CEILING_S must be from 30 to 86400/);
+    }
+    for (const v of ['0', '-5', '30s']) {
+      expect(() => ceil(v), v).toThrow(
+        /^SH_SANDBOX_CACHE_DROP_CEILING_S must be a positive integer/,
       );
     }
   });
@@ -485,5 +502,19 @@ describe('the sandbox profile deps (SBX0 §4.1)', () => {
     ];
     for (const call of calls)
       await expect(call()).rejects.toMatchObject({ code: 'internal_error' });
+  });
+});
+
+describe('SH_SANDBOX_MAX_CONCURRENT_CREATES (#1094)', () => {
+  it('defaults to 16, accepts a positive integer, and refuses 0 or non-integers', () => {
+    expect(configFromEnv(env()).sandbox!.maxConcurrentCreates).toBe(16);
+    expect(
+      configFromEnv(env({ SH_SANDBOX_MAX_CONCURRENT_CREATES: '4' })).sandbox!.maxConcurrentCreates,
+    ).toBe(4);
+    for (const bad of ['0', '-2', 'abc']) {
+      expect(() => configFromEnv(env({ SH_SANDBOX_MAX_CONCURRENT_CREATES: bad }))).toThrow(
+        /SH_SANDBOX_MAX_CONCURRENT_CREATES must be a positive integer/,
+      );
+    }
   });
 });

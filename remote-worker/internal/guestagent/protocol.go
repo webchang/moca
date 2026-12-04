@@ -85,7 +85,8 @@ type Request struct {
 	// MaxProcesses is the host's SH_LEASE_MAX_PROCESSES, sent on process_start: the
 	// cap on running tracked processes.
 	MaxProcesses int `json:"max_processes,omitempty"`
-	// CacheDropAfterS is the host's SH_LEASE_CACHE_DROP_S, sent on every lease request
+	// CacheDropAfterS is the lease's drop delay (the owner's, clamped, else the host's
+	// SH_LEASE_CACHE_DROP_S), sent on every lease request
 	// (F1 of the E17b report): once the lease has served no request for this long after
 	// this one, the agent drops the guest's clean page cache, so free-page reporting hands
 	// it back to the host and the lease's charge falls toward its working set. 0: never.
@@ -152,6 +153,11 @@ type End struct {
 	// Tracked is the agent's whole tracked-process table, on every lease End, so the
 	// host's mirror of it is never stale. omitempty: an empty table adds no key.
 	Tracked []TrackedProcess `json:"tracked,omitempty"`
+	// GuestPeakKB is the peak of `MemTotal - MemAvailable` sampled while the command ran
+	// (#1064, mempeak.go): what the guest needed, so a template's guest size can be set
+	// from its use. omitempty: a guest that cannot read /proc/meminfo, and an old agent,
+	// add no key, which the host reads as "not measured" rather than as zero used.
+	GuestPeakKB int64 `json:"guest_peak_kb,omitempty"`
 }
 
 func WriteFrame(w io.Writer, k Kind, payload []byte) error {

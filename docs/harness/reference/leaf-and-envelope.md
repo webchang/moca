@@ -36,8 +36,11 @@ for its gate with `item.require_approval`), `tenant`, `configRef`, `problemState
 
 **`configRef`** names a [config bundle](../how-to/promote-claude-workflow.md) (`sha256:` plus 64 lowercase hex
 characters). It applies to **prompt and solve leaves only**; a verdict leaf never reads it and runs without the
-bundle's skills, with no warning. It must be in the envelope: `/runs` does not use the session's bound
-bundle (unlike `/turn`). At request time only a non-blank string is required (`null` counts as absent; a
+bundle's skills, with no warning. An **authenticated** `/runs` takes it from the credential exchange like
+`/turn` does, and refuses an envelope value that disagrees with 400 `configRef_conflict` (#459): a leaf and
+a turn of one session share one config-overlay link, so a session may only ever name one bundle. It must be
+in the envelope only for an unauthenticated `/runs`, which has no exchange to ask.
+At request time only a non-blank string is required (`null` counts as absent; a
 blank or non-string value is 400 `configRef_invalid`); the digest format is checked when the bundle is
 resolved, and a bad digest comes back as a 200 `failed` result with reason `error`, not a 400.
 
@@ -70,7 +73,7 @@ The 200 body is a `LeafResult`:
 
 A `failed` result is returned as HTTP 200 on the sync path, not as a 4xx or 5xx, except `saturated`,
 which becomes 503 with `Retry-After`. Every non-saturated outcome is stored at `leaf:result:<id>` with
-a TTL of `LEAF_RESULT_TTL_SECONDS` (default 604800, seven days); the last write wins. `GET /runs/status?sessionId=`
+a TTL of `LEAF_RESULT_TTL_SECONDS` (default 604800, seven days); the last write wins. `GET /v1/runs/status?sessionId=`
 returns a **reduced view** of that record, not the whole result: no `message` on `failed` (the stored
 record keeps none either), no `usage` on `solved` and `responded`, and `paused` repeats `gateId` at the top
 level and inside `gate`. A session with no record yet, or none at all, answers `200 {status: "queued"}`,
@@ -93,7 +96,7 @@ solve leaf asks with `requireApproval: true` on its own envelope. The leaf is to
 `request_approval` once and stop; on a verdict leaf `submit_verdict` is withheld until a decision
 exists (the other two have nothing to withhold). The run then returns
 `{status: "paused", gateId, gate: {summary, proposed_action}}` (also stored, and shown by
-`/runs/status` in its reduced view). There is no `awaiting_approval` status in the current code.
+`/v1/runs/status` in its reduced view). There is no `awaiting_approval` status in the current code.
 
 To resolve it, re-POST the **same envelope** to `/v1/runs` with an inline decision:
 
@@ -166,7 +169,7 @@ records a turn and queues its id. The queue carries a turn id and nothing else �
 credential, no bearer token — and the worker rebuilds the envelope from the record at dequeue. The
 drain loop that does so **runs on P6 today**, opt-in behind `SH_ASYNC_DRAIN` and
 `MOCA_TENANCY=single`; see [dispatch archetypes](../concepts/dispatch-archetypes.md). Its result is
-written per turn and read back with `GET /v1/sessions/{id}/turns/{turnId}`, so `/runs/status` — this
+written per turn and read back with `GET /v1/sessions/{id}/turns/{turnId}`, so `/v1/runs/status` — this
 route's own status endpoint — never reports an async turn: it answers `queued` forever, or returns
 the session's last synchronous result as if it were the answer. Cron still has no P6 equivalent
 ([#536](https://github.com/rossoctl/moca/issues/536)).

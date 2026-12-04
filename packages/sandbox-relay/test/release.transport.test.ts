@@ -6,9 +6,9 @@ import { RELEASE_MAX_INFLIGHT, releaseErrorStatus } from '../src/sandbox-caller.
 import {
   HARNESS,
   closeAll,
+  manualTimers,
   reasons,
   relay,
-  sleep,
   token,
   tokenB,
   worker,
@@ -22,8 +22,10 @@ import {
 
 afterEach(closeAll);
 
-/** A short release timeout, so a silent worker ends a call in the test's time. */
+/** The release timeout, which the tests that reach it fire through manualTimers. */
 const SHORT = { releaseTimeoutMs: 300 };
+/** A release timeout out of play: the tests that use it end every release themselves. */
+const LONG = { releaseTimeoutMs: 3_600_000 };
 const CAPS = [RELEASE_CAPABILITY];
 
 interface CallResult {
@@ -60,7 +62,7 @@ const answers =
 
 /** A worker with the capability, answering every release with `reply`. */
 const releaseWorker = (attach: string, reply?: ReleaseReply, caps = CAPS) =>
-  worker(attach, 'sbx_default', 'auto', 0, undefined, undefined, undefined, caps, reply);
+  worker(attach, 'sbx_default', 'auto', undefined, undefined, undefined, caps, reply);
 
 describe('Release (#338)', () => {
   it("sends the token's own workspace key and returns the worker's outcome", async () => {
@@ -134,9 +136,14 @@ describe('Release (#338)', () => {
   });
 
   it('times out on a worker that never answers', async () => {
-    const r = await relay({}, SHORT);
+    const t = manualTimers();
+    const r = await relay({}, { ...SHORT, timers: t.timers });
     const w = await releaseWorker(r.attach);
-    const got = await release(r.exec, token());
+    const call = release(r.exec, token());
+    await w.untilLength(w.releases, 1);
+    expect([...t.armed.values()].map((a) => a.ms)).toEqual([SHORT.releaseTimeoutMs]);
+    t.fireAll();
+    const got = await call;
     expect(got.code).toBe(status.DEADLINE_EXCEEDED);
     expect(w.releases).toHaveLength(1);
     expect(releaseLines(r.lines)[0]).toMatchObject({ outcome: 'timeout' });
@@ -161,22 +168,20 @@ describe('Release (#338)', () => {
   });
 
   it('is unavailable with no live worker, and fails a waiting call when the worker goes away', async () => {
-    const r = await relay({}, { releaseTimeoutMs: 5_000 });
+    const r = await relay({}, LONG);
     expect((await release(r.exec, token())).code).toBe(status.UNAVAILABLE);
     const w = await releaseWorker(r.attach);
     const pending = release(r.exec, token());
-    await sleep(150);
-    expect(w.releases).toHaveLength(1);
+    await w.untilLength(w.releases, 1);
     w.close();
     expect((await pending).code).toBe(status.UNAVAILABLE);
   });
 
   it(`answers busy past ${RELEASE_MAX_INFLIGHT} releases in flight for one sandbox`, async () => {
-    const r = await relay({}, { releaseTimeoutMs: 5_000 });
+    const r = await relay({}, LONG);
     const w = await releaseWorker(r.attach);
     const held = Array.from({ length: RELEASE_MAX_INFLIGHT }, () => release(r.exec, token()));
-    await sleep(150);
-    expect(w.releases).toHaveLength(RELEASE_MAX_INFLIGHT);
+    await w.untilLength(w.releases, RELEASE_MAX_INFLIGHT);
     const over = await release(r.exec, token());
     expect(over.code).toBe(status.RESOURCE_EXHAUSTED);
     for (const f of w.releases) {

@@ -21,6 +21,7 @@ import { MEMBER_SUBJECT_FORMS, MEMBER_SUBJECT_RE } from './identity.js';
 import {
   isEnrolledForSandbox,
   MIN_IDLE_TIMEOUT_S,
+  MIN_CACHE_DROP_S,
   MIN_SANDBOX_LIFETIME_S,
   type SandboxConfig,
 } from './sandbox-config.js';
@@ -179,6 +180,7 @@ function sandboxBody(v: SandboxView, cfg: SandboxConfig) {
     labels: v.labels,
     mode: v.mode,
     idleTimeoutS: v.idleTimeoutS,
+    cacheDropS: v.cacheDropS ?? 0,
     modeEpoch: v.modeEpoch,
     idleLifetimeS: lifetimeOf(cfg, v),
   };
@@ -242,6 +244,22 @@ function parseIdleTimeout(raw: unknown, cfg: SandboxConfig): number {
   return raw as number;
 }
 
+/** The owner's lease page-cache drop delay: omitted is 0 (the worker's); given, 30..the ceiling. */
+function parseCacheDrop(raw: unknown, cfg: SandboxConfig): number {
+  if (raw === undefined) return 0;
+  if (
+    !Number.isSafeInteger(raw) ||
+    (raw as number) < MIN_CACHE_DROP_S ||
+    (raw as number) > cfg.cacheDropCeilingS
+  ) {
+    throw new CpError(
+      'invalid_request',
+      `cacheDropS must be an integer from ${MIN_CACHE_DROP_S} to ${cfg.cacheDropCeilingS}`,
+    );
+  }
+  return raw as number;
+}
+
 /**
  * Expiry is computed (spec §5.2): a sandbox past its expiresAt, or deleted, refuses here with no job
  * run. A record past its retention never gets here: the store's get has purged it (404).
@@ -287,7 +305,13 @@ async function underPolicy(
 ): Promise<SandboxRecord> {
   const { cfg, store } = service(deps);
   if (rec.mode === 'per-exec' || cfg.modesAllowed.has(rec.mode)) return rec;
-  const changed = await store.setMode(rec.id, 'per-exec', rec.idleTimeoutS, now);
+  const changed = await store.setMode(
+    rec.id,
+    'per-exec',
+    rec.idleTimeoutS,
+    rec.cacheDropS ?? 0,
+    now,
+  );
   if (!changed) return refuseGone(store, rec.id, now);
   const next = changed.record;
   await auditBestEffort(deps, 'sandbox_mode_changed', rec.id, {
@@ -336,6 +360,10 @@ async function extend(deps: CpDeps, rec: SandboxRecord, now: number): Promise<Sa
  */
 const idleClaim = (deps: CpDeps, rec: SandboxRecord): number =>
   Math.min(rec.idleTimeoutS, service(deps).cfg.idleCeilingS);
+
+/** The cache drop a sandbox token carries, clamped to the ceiling as idleClaim is. 0 stays 0. */
+const cacheDropClaim = (deps: CpDeps, rec: SandboxRecord): number =>
+  Math.min(rec.cacheDropS ?? 0, service(deps).cfg.cacheDropCeilingS);
 
 /** A set-mode token for the record's mode and epoch, as they are now (spec §8.2). */
 function setModeTokenFor(deps: CpDeps, rec: SandboxRecord, now: number): string {
@@ -1022,6 +1050,29 @@ function policyStore(deps: CpDeps): PolicyStore {
   return deps.policy;
 }
 
+/** The back-off a maintenance refusal asks for: the flag has no end time, so it is a plain retry. */
+const MAINTENANCE_RETRY_S = 30;
+
+/**
+ * Refuses new work while an admin holds the policy's `maintenance` (#1066): a new sandbox and a new
+ * activation lease, which together are everything that puts work on a host, so an operator drains
+ * to 0 live sandboxes (`GET /v1/sandboxes?all=1`) and restarts without a create landing just after
+ * the count. Execs, deletes, releases and every read go on, so nothing already running is
+ * disturbed. A deployment with no policy store (SH_PROVENANCE_DIR unset) has no flag to hold and is
+ * never in maintenance.
+ */
+async function refuseInMaintenance(deps: CpDeps, what: string): Promise<void> {
+  if (!deps.policy) return;
+  if ((await deps.policy.current()).policy.maintenance !== true) return;
+  throw new CpError(
+    'maintenance',
+    `the sandbox service is in maintenance: ${what} until an admin clears it (live sandboxes keep running)`,
+    undefined,
+    undefined,
+    MAINTENANCE_RETRY_S,
+  );
+}
+
 /** `b-` and the same 26 random hex characters a sandbox id takes (sandboxId: a UUID's fixed nibbles dropped). */
 const buildHandle = (raw: string): string => `b-${sandboxId(raw).slice('sbx-'.length)}`;
 
@@ -1698,6 +1749,9 @@ async function takeLease(
   reason: 'owner' | 'first_use',
 ): Promise<{ until: number; host: string | null }> {
   if (!hostManaged(target)) throw deploymentRun(d0.id);
+  // Every lease -- the activate route's, and the one a sandbox or session create takes on first use
+  // (requireActive) -- so maintenance stops a build being started on a host by any path.
+  await refuseInMaintenance(deps, 'no activation is taken');
   const { cat } = writable(deps);
   return activationLock(cat).run('activation', () =>
     takeLeaseLocked(deps, p, d0, target, leaseSeconds, reason),
@@ -2741,6 +2795,57 @@ function policyWidens(cur: Policy, next: Policy): string[] {
   return out;
 }
 
+/**
+ * Per-store count of in-flight `createSandbox` calls within this process (#1094). A burst of
+ * concurrent creates otherwise piles up policy reads, readiness scans, activation simulations and
+ * store writes in the V8 heap simultaneously; excess requests fail fast with 503 `server_busy`
+ * and `Retry-After: 1` instead of queueing unboundedly in memory.
+ */
+const inFlightCreates = new WeakMap<SandboxStore, number>();
+const CREATE_BUSY_RETRY_S = 1;
+
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,255}$/;
+/** How long a completed key replays its sandbox. */
+const IDEMPOTENCY_TTL_S = 86_400;
+/**
+ * How long a `pending` claim holds its key past its holder's last heartbeat (#1094). Only a live
+ * process completes or releases a claim, so a replica that dies mid-create (the exit-139 crash in
+ * #1094) leaves the key pending; with the full TTL every retry would answer
+ * `idempotency_in_flight` for a day. A live holder renews the claim every
+ * IDEMPOTENCY_HEARTBEAT_MS for as long as its create runs -- one queued behind the template's
+ * other creates included -- so only a holder that stopped beating loses the key. Like
+ * CLAIM_GRACE_MS for turns, not a setting.
+ */
+const IDEMPOTENCY_PENDING_TTL_S = 60;
+/** A third of the pending TTL, so two beats in a row can be lost before the claim lapses. */
+const IDEMPOTENCY_HEARTBEAT_MS = 20_000;
+const IDEMPOTENCY_IN_FLIGHT_RETRY_S = 1;
+
+function parseIdempotencyKey(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!IDEMPOTENCY_KEY_RE.test(trimmed)) {
+    throw new CpError(
+      'invalid_request',
+      'Idempotency-Key must be 1..255 ASCII characters matching [A-Za-z0-9._:-]',
+    );
+  }
+  return trimmed;
+}
+
+function sandboxCreateFingerprint(input: {
+  template: string;
+  activate: boolean;
+  name: string;
+  labels: Record<string, string>;
+  mode: SandboxModeName;
+  idleTimeoutS: number;
+  cacheDropS: number;
+  idleLifetimeS: number;
+}): string {
+  return sha256Hex(canonicalJson(input));
+}
+
 export const SANDBOX_HANDLERS: Record<string, Handler> = {
   // The template reads (template lifecycle spec §4), on every route profile (§4.1): on `harness`
   // and `combined` requireReader admits any logged-in subject. The worker id is deployment
@@ -3022,74 +3127,204 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
   createSandbox: async (ctx, deps) => {
     const p = requireEnrolled(ctx, deps);
     const { cfg, store } = service(deps);
-    const b = asRecord(ctx.body);
-    if (typeof b.template !== 'string')
-      throw new CpError('invalid_request', 'template is required');
-    if (b.activate !== undefined && typeof b.activate !== 'boolean')
-      throw new CpError('invalid_request', 'activate must be true or false');
-    const template = await resolveForUse(deps, p, b.template);
-    if (b.name !== undefined && (typeof b.name !== 'string' || !NAME_RE.test(b.name))) {
-      throw new CpError('invalid_request', `name must match ${NAME_RE}`);
+    const idempotencyKey = parseIdempotencyKey(ctx.idempotencyKey);
+    // Before anything is read or written: a create on an already-active build takes no lease, so
+    // this is what maintenance stops (#1066). It runs ahead of the busy gate, so a burst during
+    // maintenance gets the actionable `maintenance` answer rather than `server_busy`.
+    await refuseInMaintenance(deps, 'no sandbox is created');
+    // No await between this read and the increment below, so concurrent creates cannot race past
+    // the bound. The gate comes before the Idempotency-Key claim, so a busy answer takes no claim.
+    const activeCreates = inFlightCreates.get(store) ?? 0;
+    if (activeCreates >= cfg.maxConcurrentCreates) {
+      throw new CpError(
+        'server_busy',
+        'too many concurrent sandbox creations are in flight; retry after the wait',
+        undefined,
+        undefined,
+        CREATE_BUSY_RETRY_S,
+      );
     }
-    const labels = parseLabels(b.labels);
-    const mode = b.mode === undefined ? 'per-exec' : parseMode(b.mode, cfg);
-    const idleTimeoutS = parseIdleTimeout(b.idleTimeoutS, cfg);
-    const idleLifetimeS = parseLifetime(b.idleLifetimeS, cfg);
-    await requireActive(deps, p, template, b.activate !== false);
-    const now = seconds(deps);
-    const id = sandboxId(deps.newId());
-    // Create does no I/O to the worker: the first Exec creates the workspace, and wsk being the
-    // sandbox's own id is what makes a new sandbox always start empty (spec §5.1).
-    const rec: SandboxRecord = {
-      id,
-      owner: p.sub,
-      tenant: p.tenant,
-      name: (b.name as string | undefined) ?? '',
-      template: template.id,
-      worker: template.worker,
-      buildId: template.buildId,
-      wsk: id,
-      labels,
-      createdAt: now,
-      expiresAt: now + idleLifetimeS,
-      idleLifetimeS,
-      mode,
-      idleTimeoutS,
-      // Per-exec is epoch 0, as every sandbox made before modes existed is. A lease mode starts at
-      // 1 (ruling R8): the worker serves every epoch-0 Exec as unversioned per-Exec, so a lease at
-      // 0 could never be served. At 1 it is served per-Exec only until the first set_mode makes
-      // the workspace's epoch known (spec §8.2), which the client sends right after create.
-      modeEpoch: mode === 'per-exec' ? 0 : 1,
-    };
-    const outcome = await createUnlessEnded(deps, template, () =>
-      store.create(
-        rec,
-        { perSubject: cfg.maxPerSubject, total: cfg.maxTotal, retentionS: cfg.retentionS },
-        now,
-      ),
-    );
-    if (outcome === 'quota_subject') {
-      throw new CpError('quota_exceeded', `at most ${cfg.maxPerSubject} live sandboxes per user`);
-    }
-    if (outcome === 'quota_total') {
-      throw new CpError('quota_exceeded', 'the sandbox service is at capacity');
-    }
-    if (outcome === 'name_conflict') {
-      throw new CpError('name_conflict', `you already have a live sandbox named '${rec.name}'`);
-    }
-    await audit(deps, p.sub, id, 'sandbox_created');
-    // Its lease (§7.1): the caller's live lease on the build, by the activate record that granted it.
-    const lease = liveLeases(template.build, now).find((l) => l.subject === p.sub);
-    // Every sandbox has its start record (§7.1): one whose record could not be written is undone
-    // before the error answers (500, as a failed append answers on every route), so the client,
-    // which never learned the id, is left nothing to clean up and may simply retry (#806).
+    inFlightCreates.set(store, activeCreates + 1);
     try {
-      await sandboxCreated(deps, rec, p.sub, lease?.record ?? null);
-    } catch (err) {
-      await rollBackCreate(deps, store, rec, p.sub);
-      throw err;
+      const b = asRecord(ctx.body);
+      if (typeof b.template !== 'string')
+        throw new CpError('invalid_request', 'template is required');
+      if (b.activate !== undefined && typeof b.activate !== 'boolean')
+        throw new CpError('invalid_request', 'activate must be true or false');
+      const template = await resolveForUse(deps, p, b.template);
+      if (b.name !== undefined && (typeof b.name !== 'string' || !NAME_RE.test(b.name))) {
+        throw new CpError('invalid_request', `name must match ${NAME_RE}`);
+      }
+      const labels = parseLabels(b.labels);
+      const mode = b.mode === undefined ? 'per-exec' : parseMode(b.mode, cfg);
+      const idleTimeoutS = parseIdleTimeout(b.idleTimeoutS, cfg);
+      const cacheDropS = parseCacheDrop(b.cacheDropS, cfg);
+      const idleLifetimeS = parseLifetime(b.idleLifetimeS, cfg);
+      const name = (b.name as string | undefined) ?? '';
+      const activate = b.activate !== false;
+      let now = seconds(deps);
+
+      let fingerprint: string | undefined;
+      if (idempotencyKey !== undefined) {
+        fingerprint = sandboxCreateFingerprint({
+          template: b.template,
+          activate,
+          name,
+          labels,
+          mode,
+          idleTimeoutS,
+          cacheDropS,
+          idleLifetimeS,
+        });
+        const claim = await store.claimIdempotency(
+          p.sub,
+          idempotencyKey,
+          fingerprint,
+          now,
+          IDEMPOTENCY_PENDING_TTL_S,
+        );
+        if (claim.outcome === 'conflict') {
+          throw new CpError(
+            'idempotency_conflict',
+            'Idempotency-Key was already used with different request parameters',
+          );
+        }
+        if (claim.outcome === 'in_flight') {
+          throw new CpError(
+            'idempotency_in_flight',
+            'a request with this Idempotency-Key is already in progress',
+            undefined,
+            undefined,
+            IDEMPOTENCY_IN_FLIGHT_RETRY_S,
+          );
+        }
+        if (claim.outcome === 'replay') {
+          const existing = await store.get(claim.sandboxId, now);
+          // A replay answers the create it repeats: a sandbox that has since ended (deleted or
+          // expired) is not one, and a 201 naming it would read as a fresh, ready sandbox.
+          if (!existing || existing.owner !== p.sub || !isLive(existing, now)) {
+            throw new CpError(
+              'idempotency_conflict',
+              'the sandbox created for this Idempotency-Key has ended; send the create with a new key',
+            );
+          }
+          return {
+            status: 201,
+            headers: { 'Idempotency-Replayed': 'true' },
+            body: sandboxBody(viewOf(existing, now), cfg),
+          };
+        }
+      }
+
+      // The claim's heartbeat: while this create runs, however long it queues, its key stays
+      // in flight; it stops with the create, so a holder that dies stops renewing (#1094).
+      const heartbeat =
+        idempotencyKey !== undefined && fingerprint !== undefined
+          ? setInterval(() => {
+              void store
+                .refreshIdempotency(
+                  p.sub,
+                  idempotencyKey,
+                  fingerprint,
+                  seconds(deps),
+                  IDEMPOTENCY_PENDING_TTL_S,
+                )
+                .catch(() => {});
+            }, IDEMPOTENCY_HEARTBEAT_MS)
+          : undefined;
+      heartbeat?.unref();
+      // Set once the record is stored and not rolled back: from then on a sandbox exists, so a
+      // failure must not release the claim -- a retry with the key would create a second one.
+      let stored = false;
+      try {
+        await requireActive(deps, p, template, activate);
+        // The record's clock reads after activation, as it did before the claim moved ahead of it.
+        now = seconds(deps);
+        const id = sandboxId(deps.newId());
+        // Create does no I/O to the worker: the first Exec creates the workspace, and wsk being the
+        // sandbox's own id is what makes a new sandbox always start empty (spec §5.1).
+        const rec: SandboxRecord = {
+          id,
+          owner: p.sub,
+          tenant: p.tenant,
+          name,
+          template: template.id,
+          worker: template.worker,
+          buildId: template.buildId,
+          wsk: id,
+          labels,
+          createdAt: now,
+          expiresAt: now + idleLifetimeS,
+          idleLifetimeS,
+          mode,
+          idleTimeoutS,
+          ...(cacheDropS ? { cacheDropS } : {}),
+          // Per-exec is epoch 0, as every sandbox made before modes existed is. A lease mode starts at
+          // 1 (ruling R8): the worker serves every epoch-0 Exec as unversioned per-Exec, so a lease at
+          // 0 could never be served. At 1 it is served per-Exec only until the first set_mode makes
+          // the workspace's epoch known (spec §8.2), which the client sends right after create.
+          modeEpoch: mode === 'per-exec' ? 0 : 1,
+        };
+        const outcome = await createUnlessEnded(deps, template, () =>
+          store.create(
+            rec,
+            { perSubject: cfg.maxPerSubject, total: cfg.maxTotal, retentionS: cfg.retentionS },
+            now,
+          ),
+        );
+        if (outcome === 'quota_subject') {
+          throw new CpError(
+            'quota_exceeded',
+            `at most ${cfg.maxPerSubject} live sandboxes per user`,
+          );
+        }
+        if (outcome === 'quota_total') {
+          throw new CpError('quota_exceeded', 'the sandbox service is at capacity');
+        }
+        if (outcome === 'name_conflict') {
+          throw new CpError('name_conflict', `you already have a live sandbox named '${rec.name}'`);
+        }
+        stored = true;
+        await audit(deps, p.sub, id, 'sandbox_created');
+        // Its lease (§7.1): the caller's live lease on the build, by the activate record that granted it.
+        const lease = liveLeases(template.build, now).find((l) => l.subject === p.sub);
+        // Every sandbox has its start record (§7.1): one whose record could not be written is undone
+        // before the error answers (500, as a failed append answers on every route), so the client,
+        // which never learned the id, is left nothing to clean up and may simply retry (#806).
+        try {
+          await sandboxCreated(deps, rec, p.sub, lease?.record ?? null);
+        } catch (err) {
+          await rollBackCreate(deps, store, rec, p.sub);
+          stored = false;
+          throw err;
+        }
+        if (idempotencyKey !== undefined && fingerprint !== undefined) {
+          // The sandbox exists and is recorded, so the answer is 201 even if this write fails: a
+          // lost completion only means a retry after the pending grace creates again, where failing
+          // here would lose this answer -- the very case the key is for.
+          await store
+            .completeIdempotency(p.sub, idempotencyKey, fingerprint, rec.id, now, IDEMPOTENCY_TTL_S)
+            .catch((err: unknown) =>
+              console.error(
+                `[control-plane] recording sandbox ${rec.id} against its Idempotency-Key failed: ` +
+                  (err as Error).message,
+              ),
+            );
+        }
+        return { status: 201, body: sandboxBody(viewOf(rec, now), cfg) };
+      } catch (err) {
+        if (!stored && idempotencyKey !== undefined && fingerprint !== undefined) {
+          await store.releaseIdempotency(p.sub, idempotencyKey, fingerprint).catch(() => {});
+        }
+        throw err;
+      } finally {
+        clearInterval(heartbeat);
+      }
+    } finally {
+      const remaining = (inFlightCreates.get(store) ?? 1) - 1;
+      if (remaining <= 0) inFlightCreates.delete(store);
+      else inFlightCreates.set(store, remaining);
     }
-    return { status: 201, body: sandboxBody(viewOf(rec, now), cfg) };
   },
 
   listSandboxes: async (ctx, deps) => {
@@ -3213,6 +3448,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       mode: rec.mode,
       modeEpoch: rec.modeEpoch,
       idleTimeoutS: idleClaim(deps, rec),
+      cacheDropS: cacheDropClaim(deps, rec),
       ttlSeconds: cfg.tokenTtlS,
       notAfter: rec.expiresAt,
       iss: cfg.issuer,
@@ -3253,10 +3489,11 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       );
     const mode = parseMode(b.mode, cfg);
     const idleTimeoutS = parseIdleTimeout(b.idleTimeoutS, cfg);
+    const cacheDropS = parseCacheDrop(b.cacheDropS, cfg);
     // A mode change is activity: slide the deadline first, so a refusal (a delete that landed since
     // the read) or a Redis failure leaves the epoch alone; setMode's read-back carries the move.
     await extend(deps, rec, now);
-    const changed = await store.setMode(rec.id, mode, idleTimeoutS, now);
+    const changed = await store.setMode(rec.id, mode, idleTimeoutS, cacheDropS, now);
     // Deleted, expired or past retention since the read above.
     if (!changed) return refuseGone(store, rec.id, now);
     const next = changed.record;

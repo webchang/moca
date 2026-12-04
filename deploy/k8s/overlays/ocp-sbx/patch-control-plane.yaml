@@ -55,8 +55,13 @@ spec:
                 { configMapKeyRef: { name: sbx-settings, key: SH_SANDBOX_MAX_PER_SUBJECT } }
             - name: SH_SANDBOX_MAX_TOTAL
               valueFrom: { configMapKeyRef: { name: sbx-settings, key: SH_SANDBOX_MAX_TOTAL } }
+            # Optional: setup.sh writes it only when SBX_MAX_CONCURRENT_CREATES is set (#1094).
+            - name: SH_SANDBOX_MAX_CONCURRENT_CREATES
+              valueFrom:
+                configMapKeyRef:
+                  { name: sbx-settings, key: SH_SANDBOX_MAX_CONCURRENT_CREATES, optional: true }
             # The lease policy (lease-mode spec §8.1). Optional: absent, the control plane's
-            # defaults apply -- per-exec only (lease off) and 1800 s.
+            # defaults apply -- per-exec,lease (level 1 allowed, #844) and 1800 s for both ceilings.
             - name: SH_SANDBOX_MODES_ALLOWED
               valueFrom:
                 configMapKeyRef:
@@ -65,6 +70,10 @@ spec:
               valueFrom:
                 configMapKeyRef:
                   { name: sbx-settings, key: SH_SANDBOX_IDLE_CEILING_S, optional: true }
+            - name: SH_SANDBOX_CACHE_DROP_CEILING_S
+              valueFrom:
+                configMapKeyRef:
+                  { name: sbx-settings, key: SH_SANDBOX_CACHE_DROP_CEILING_S, optional: true }
       volumes:
         - name: credentials
           # The base (ADR-0045) makes this a PROJECTED volume so the test-user secret can come from
@@ -97,4 +106,14 @@ spec:
                   optional: true
                   items:
                     - { key: MOCA_RELAY_RELEASE_TOKEN, path: MOCA_RELAY_RELEASE_TOKEN }
+              # ADR-0045 test users: the shared secret, optional the same two ways -- only a stack
+              # with SBX_TEST_USERS on (deploy/sbx/setup.sh) has the Secret moca-test-users, and
+              # this source re-listing (above) is what drops the base's own optional source for it,
+              # so it must be here. A one-time roll for existing deployments, like the release
+              # bearer's source before it.
+              - secret:
+                  name: moca-test-users
+                  optional: true
+                  items:
+                    - { key: SH_TEST_USER_SECRET, path: SH_TEST_USER_SECRET }
             defaultMode: 256 # 0400

@@ -30,11 +30,13 @@ type Exec struct {
 	// token's claims; the zero values are today's per-Exec path. IdleTimeout is the
 	// owner's lease idle timeout: 0 means Config.LeaseIdleDefault, and any value is
 	// clamped to [LeaseIdleMin, LeaseIdleCeiling]. Keepalive opts the lease into the
-	// keepalive-loss rule (spec §4).
-	Mode        Mode
-	ModeEpoch   uint64
-	IdleTimeout time.Duration
-	Keepalive   bool
+	// keepalive-loss rule (spec §4). CacheDropAfter is the owner's idle page-cache drop
+	// delay, resolved by Config.leaseCacheDrop: 0 means Config.LeaseCacheDropAfter.
+	Mode           Mode
+	ModeEpoch      uint64
+	IdleTimeout    time.Duration
+	Keepalive      bool
+	CacheDropAfter time.Duration
 
 	// Kind is what the Exec asks for (plan 5): a command (the zero value) or one of the
 	// tracked-process kinds, which need lease+processes and a snapshot with
@@ -207,7 +209,7 @@ type pool struct {
 	// mounted guests at once, so ExecPhased consults this instead of Config.VMM.
 	serialize bool
 
-	mu   sync.Mutex
+	mu   notifyMutex
 	runs map[string]*runPool
 	// released holds each workspace_key a Release named, with when, so an Exec for it is
 	// refused (RefuseReleased). Entries expire after WorkspaceIdle (release.go): by then
@@ -218,11 +220,8 @@ type pool struct {
 	// every Exec, takes no lock when none is (dropRunLocked keeps it).
 	pendingReleases atomic.Int64
 	closed          bool
-	// closeSyncBound is Close's one bound on syncing the leases it detaches
-	// (LeaseCloseSyncTimeout); a field so a test need not wait it out.
-	closeSyncBound time.Duration
 	// syncCtx is the parent of every lease-end sync, the sweep's queued batches included.
-	// Close cancels it once closeSyncBound has passed since it began, so a batch still queued
+	// Close cancels it once LeaseCloseSyncTimeout has passed since it began, so a batch still queued
 	// when Close starts shares Close's bound instead of adding a LeaseEndSyncTimeout after it
 	// (PR #814 follow-up review).
 	syncCtx    context.Context
@@ -295,8 +294,7 @@ func New(cfg Config, lc Launcher, clk Clock) (Pool, error) {
 	if err := markLeaseBoot(cfg.WorkspaceRoot, cfg.LeaseEnabled); err != nil {
 		return nil, err
 	}
-	p := &pool{cfg: cfg, lc: lc, clk: clk, serialize: lc.SerializesExecsPerRun(), runs: map[string]*runPool{}, released: map[string]time.Time{}, counters: newCounters(),
-		closeSyncBound: LeaseCloseSyncTimeout}
+	p := &pool{cfg: cfg, lc: lc, clk: clk, serialize: lc.SerializesExecsPerRun(), runs: map[string]*runPool{}, released: map[string]time.Time{}, counters: newCounters()}
 	p.syncCtx, p.syncCancel = context.WithCancel(context.Background())
 	// nil unless DeferReapWorkers > 0, and nil is the whole "off" implementation: destroy
 	// below checks it, and reaper's methods are nil-safe.
@@ -392,6 +390,13 @@ type Phases struct {
 	// the acquire and is not this Exec's.
 	CPUUser, CPUSys time.Duration
 	CPUMeasured     bool
+
+	// The host side of this Exec's memory, in KiB: the VMM process's Private_Dirty
+	// sampled while the command ran (vmmmem.go, #1064). PrivDirtyPeakKB is what a
+	// template's host footprint has to cover; PrivDirtyEndKB is the last reading, taken
+	// as the Exec ends -- on the per-Exec path, just before the VMM is killed. Both 0
+	// when the VM does not implement vmmMemReporter, which reads as "not measured".
+	PrivDirtyPeakKB, PrivDirtyEndKB int64
 }
 
 // ExecPhased is Exec with instrumentation. Exec delegates to it with a throwaway
@@ -601,6 +606,7 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 		}
 	}
 	if resumeErr != nil {
+		logConsoleTail(key, vm, "resume") // a guest that died in the mount says so here
 		if cErr := p.classify(ctx, &timedOut, timeoutS); cErr != nil {
 			return Result{}, cErr
 		}
@@ -608,6 +614,7 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 	}
 
 	t0 = p.clk.Now()
+	mem := startVMMPeak(vm, vmmMemInterval)
 	res, runErr := vm.Run(runCtx, Command{
 		Command: e.Command,
 		Stdin:   e.Stdin,
@@ -620,6 +627,13 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 	}, out)
 	if ph != nil {
 		ph.Run = p.clk.Now().Sub(t0)
+	}
+	// after the Run stamp: the final reading is not Run's time. A failed Exec's peaks are
+	// recorded too -- they are real readings of what this build asked for, and dropping
+	// them would hide exactly the Exec that ran the host out of memory.
+	p.counters.memPeaked(res.GuestPeakKB, mem.stampAndStop(ph))
+	if runErr != nil {
+		logConsoleTail(key, vm, "run")
 	}
 
 	if cErr := p.classify(ctx, &timedOut, timeoutS); cErr != nil {
@@ -1013,7 +1027,7 @@ func (p *pool) Stats() Stats {
 	s.CommittedBytes = p.committedLocked()
 	s.LeaseCommittedBytes = p.leaseCommittedLocked()
 	s.StandbyCommittedBytes = p.standbyCommittedLocked()
-	p.mu.Unlock()
+	p.mu.unlockQuiet()
 	p.counters.snapshot(&s)
 	// Read off the reaper rather than the counters: it owns the number, and a nil reaper
 	// (deferral off) reports 0 without a branch here.
@@ -1039,7 +1053,7 @@ func (p *pool) Close() error {
 	}
 	p.closed = true
 	// One bound for every sync Close and the already queued sweep batches still have to do.
-	boundTimer := time.AfterFunc(p.closeSyncBound, p.syncCancel)
+	boundTimer := p.clk.AfterFunc(LeaseCloseSyncTimeout, p.syncCancel)
 	defer boundTimer.Stop()
 	defer p.syncCancel()
 	if p.ticker != nil {
@@ -1096,7 +1110,7 @@ func (p *pool) Close() error {
 	}
 	// The detached leases: synced concurrently under one bound (LeaseCloseSyncTimeout,
 	// below the units' TimeoutStopSec), then destroyed, each gate released after its VM.
-	waitSyncs := p.syncLeaseVictimsWithin(leases, p.closeSyncBound)
+	waitSyncs := p.syncLeaseVictimsWithin(leases, LeaseCloseSyncTimeout)
 	for _, v := range leases {
 		if err := p.destroyLeaseVM(v.key, v.vm); err != nil && firstErr == nil {
 			firstErr = err

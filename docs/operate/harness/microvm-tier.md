@@ -458,7 +458,24 @@ On a tiered host, an unauthenticated `/turn` like these runs in the default tier
 **The evidence:** one journal line per Exec, always on. It names the session's workspace, the kind,
 the VM that ran it and the Exec's start (`start_ms`, epoch ms) and duration (`dur_ms`), never the
 command. `start_ms` and `dur_ms` have the same values as the opt-in `exec-timing` line
-(`SH_EXEC_TIMING=1`), which adds the phases and the VM's CPU:
+(`SH_EXEC_TIMING=1`), which adds the phases and the VM's CPU.
+
+`guest_peak_kb` is what the guest needed while the command ran — the peak of its
+`MemTotal - MemAvailable`, in KiB — so a template's guest size can be set from its real use rather
+than from the profile default. It is `0` for a guest that did not report it (an agent older than
+this field, or one whose `/proc/meminfo` could not be read), which reads as "not measured", not as
+"used nothing". A lease VM reports it per Exec, so a lease's figure is the largest of its Execs':
+
+`priv_dirty_peak_kb` and `priv_dirty_end_kb` are the same Exec from the host's side: the
+`Private_Dirty` of the VM's Firecracker process, sampled once a second while the command ran, at
+its peak and at the last reading as the Exec ended (on the per-Exec path, just before the VMM is
+killed). Private dirty pages rather than RSS because the guest's RAM is an anonymous mapping the
+VMM writes into — those pages are the host's bill for the VM, while RSS also counts the kernel
+image and the snapshot's shared, reclaimable pages. This is the figure `guest_peak_kb` cannot give:
+a guest that has handed pages back through the balloon still costs the host whatever it touched, so
+a template's **host** footprint is set from `priv_dirty_peak_kb` and its **guest** size from
+`guest_peak_kb`. Both are `0` for a VM that does not report them (a CHV VM, or a VM built outside
+the launcher), which again reads as "not measured". Per Exec for a lease VM too:
 
 ```bash
 sudo journalctl -u microvm-worker | grep 'vmpool: exec' | grep "workspace_key=\"$S\""
@@ -466,8 +483,37 @@ sudo ls /srv/workspaces/   # one directory per session
 ```
 
 ```
-vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-5 cold="first-exec" exit=0 err=<nil> start_ms=… dur_ms=…
-vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-6 cold="exhausted" exit=0 err=<nil> start_ms=… dur_ms=…
+vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-5 cold="first-exec" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=402688 priv_dirty_peak_kb=541696 priv_dirty_end_kb=539904
+vmpool: exec req=… workspace_key="<session id>" kind=command vm=vm-6 cold="exhausted" exit=0 err=<nil> start_ms=… dur_ms=… guest_peak_kb=398112 priv_dirty_peak_kb=536064 priv_dirty_end_kb=535808
+```
+
+**Per build, without reading every line:** a worker that runs with `SH_DIAG_STATS_ADDR`
+(`deploy/sbx` runbook, "The host sampler") also reports the two figures accumulated over its own
+Execs — `guestPeakMaxKB`, `guestPeakP95KB`, `privDirtyPeakMaxKB`, `privDirtyPeakP95KB` — on
+`/stats`. A worker serves exactly one template build, so these are that build's figures, and they
+reset when it restarts. Read each against its sample count, `guestPeakSamples` and
+`privDirtySamples`: a p95 over three Execs is not the claim a p95 over thirty thousand is, and a
+count of `0` means the figure was not measured, not that nothing was used (the two counts differ
+when one of the two sides does not report — a CHV VM has no host figure, an older guest agent no
+guest one). Every field is absent from `/stats` when its figure was never measured, so a worker
+that reports neither serves exactly the keys it served before. The maxima are exact; the p95s are
+nearest-rank and rounded **up** to a 16 MiB bucket, never interpolated, because a size set from
+one must not come out below what the build needed:
+
+```bash
+curl -sS http://127.0.0.1:9901/stats | jq '{guestPeakMaxKB, guestPeakP95KB, guestPeakSamples, privDirtyPeakMaxKB, privDirtyPeakP95KB, privDirtySamples}'
+```
+
+**When the guest dies:** a failed Exec or resume adds one `vmpool: console` line with the VM's
+serial console — the last 4 KiB, which is where a kernel panic and a guest-agent fatal go
+(`console=ttyS0` in the template's boot args). It names the same `workspace_key`, the VM and the
+failing step (`reason=run`, `lease_run` or `resume`), and quotes the tail so the guest's newlines
+cannot split the line. A healthy restored guest is silent — it does not boot, and command output
+travels over vsock, not the serial port — so this line appears only when something went wrong, and
+its absence after a failure says the guest was not the cause:
+
+```
+vmpool: console workspace_key="<session id>" vm=vm-7 reason=run tail="[ 512.004] Kernel panic - not syncing: … | CPU: 0 PID: 1"
 ```
 
 **A model with a direct Anthropic key:** a host with no gateway can use the public API with

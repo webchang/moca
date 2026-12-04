@@ -41,7 +41,12 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
       expect(await store.get(r.id, T0)).toEqual(r);
       expect(await store.get('sbx-missing', T0)).toBeNull();
       // The mode fields round-trip as they were given, not as defaults.
-      const leased = rec({ mode: 'lease+processes', idleTimeoutS: 120, modeEpoch: 4 });
+      const leased = rec({
+        mode: 'lease+processes',
+        idleTimeoutS: 120,
+        cacheDropS: 300,
+        modeEpoch: 4,
+      });
       expect(await store.create(leased, LIMITS, T0)).toBe('ok');
       expect(await store.get(leased.id, T0)).toEqual(leased);
       await done();
@@ -51,24 +56,26 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
       const { store, done } = await make();
       const r = rec({ name: 'm', labels: { project: 'x' } });
       await store.create(r, LIMITS, T0);
-      const first = await store.setMode(r.id, 'lease', 600, T0);
+      const first = await store.setMode(r.id, 'lease', 600, 120, T0);
       expect(first).toEqual({
-        record: { ...r, mode: 'lease', idleTimeoutS: 600, modeEpoch: 1 },
+        record: { ...r, mode: 'lease', idleTimeoutS: 600, cacheDropS: 120, modeEpoch: 1 },
         previousMode: 'per-exec',
       });
-      // Same mode and timeout: a re-sent set-mode still needs a fresh epoch.
-      expect(await store.setMode(r.id, 'lease', 600, T0)).toMatchObject({
-        record: { mode: 'lease', idleTimeoutS: 600, modeEpoch: 2 },
+      // Same mode and settings: a re-sent set-mode still needs a fresh epoch.
+      expect(await store.setMode(r.id, 'lease', 600, 120, T0)).toMatchObject({
+        record: { mode: 'lease', idleTimeoutS: 600, cacheDropS: 120, modeEpoch: 2 },
         previousMode: 'lease',
       });
-      expect(await store.setMode(r.id, 'per-exec', 0, T0)).toMatchObject({
-        record: { mode: 'per-exec', idleTimeoutS: 0, modeEpoch: 3 },
+      // Stores what it is given: 0 replaces the owner's cache drop, it does not keep it.
+      expect(await store.setMode(r.id, 'per-exec', 0, 0, T0)).toMatchObject({
+        record: { mode: 'per-exec', idleTimeoutS: 0, cacheDropS: 0, modeEpoch: 3 },
         previousMode: 'lease',
       });
       expect(await store.get(r.id, T0)).toEqual({
         ...r,
         mode: 'per-exec',
         idleTimeoutS: 0,
+        cacheDropS: 0,
         modeEpoch: 3,
       });
       await done();
@@ -79,8 +86,8 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
       const r = rec();
       await store.create(r, LIMITS, T0);
       const out = await Promise.all([
-        store.setMode(r.id, 'lease', 300, T0),
-        store.setMode(r.id, 'lease+processes', 900, T0),
+        store.setMode(r.id, 'lease', 300, 0, T0),
+        store.setMode(r.id, 'lease+processes', 900, 0, T0),
       ]);
       expect(out.map((o) => o?.record.modeEpoch).sort()).toEqual([1, 2]);
       expect((await store.get(r.id, T0))?.modeEpoch).toBe(2);
@@ -93,11 +100,11 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
 
     it('gives undefined from setMode for a missing or deleted sandbox, and changes nothing', async () => {
       const { store, done } = await make();
-      expect(await store.setMode('sbx-missing', 'lease', 600, T0)).toBeUndefined();
+      expect(await store.setMode('sbx-missing', 'lease', 600, 0, T0)).toBeUndefined();
       const r = rec();
       await store.create(r, LIMITS, T0);
       await store.markDeleted(r.id, T0 + 1, LIMITS.retentionS);
-      expect(await store.setMode(r.id, 'lease', 600, T0)).toBeUndefined();
+      expect(await store.setMode(r.id, 'lease', 600, 0, T0)).toBeUndefined();
       expect(await store.get(r.id, T0 + 2)).toMatchObject({
         mode: 'per-exec',
         idleTimeoutS: 0,
@@ -113,11 +120,11 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
       const { store, done } = await make();
       const r = rec({ expiresAt: T0 + 10 });
       await store.create(r, LIMITS, T0);
-      expect(await store.setMode(r.id, 'lease', 600, T0 + 9)).toMatchObject({
+      expect(await store.setMode(r.id, 'lease', 600, 0, T0 + 9)).toMatchObject({
         record: { mode: 'lease', modeEpoch: 1 },
       });
-      expect(await store.setMode(r.id, 'per-exec', 0, T0 + 10)).toBeUndefined();
-      expect(await store.setMode(r.id, 'per-exec', 0, T0 + 11)).toBeUndefined();
+      expect(await store.setMode(r.id, 'per-exec', 0, 0, T0 + 10)).toBeUndefined();
+      expect(await store.setMode(r.id, 'per-exec', 0, 0, T0 + 11)).toBeUndefined();
       expect(await store.get(r.id, T0 + 11)).toMatchObject({
         mode: 'lease',
         idleTimeoutS: 600,
@@ -130,7 +137,7 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
       const { store, done } = await make();
       const r = rec({ labels: { project: 'p' } });
       await store.create(r, LIMITS, T0);
-      const out = (await store.setMode(r.id, 'lease', 60, T0))!.record;
+      const out = (await store.setMode(r.id, 'lease', 60, 0, T0))!.record;
       out.labels.project = 'mutated';
       out.modeEpoch = 99;
       expect(await store.get(r.id, T0)).toMatchObject({ labels: { project: 'p' }, modeEpoch: 1 });
@@ -401,6 +408,105 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
         ...gone,
         deletedAt: T0 + 1,
         releasedAt: T0 + 3,
+      });
+      await done();
+    });
+    it('claims, replays, conflicts, and releases Idempotency-Keys per owner (#1094)', async () => {
+      const { store, done } = await make();
+      const fp1 = 'fp-payload-1';
+      const fp2 = 'fp-payload-2';
+
+      // Fresh claim succeeds as pending -> concurrent duplicate sees in_flight.
+      expect(await store.claimIdempotency('github:1', 'req-1', fp1, T0, 3600)).toEqual({
+        outcome: 'claimed',
+      });
+      expect(await store.claimIdempotency('github:1', 'req-1', fp1, T0, 3600)).toEqual({
+        outcome: 'in_flight',
+      });
+      // Different payload while in flight -> conflict.
+      expect(await store.claimIdempotency('github:1', 'req-1', fp2, T0, 3600)).toEqual({
+        outcome: 'conflict',
+      });
+      // Scoped per owner: another subject with the same key claims independently.
+      expect(await store.claimIdempotency('github:2', 'req-1', fp2, T0, 3600)).toEqual({
+        outcome: 'claimed',
+      });
+
+      // Completing transitions to replay with the stored sandbox id.
+      await store.completeIdempotency('github:1', 'req-1', fp1, 'sbx-created-1', T0, 3600);
+      expect(await store.claimIdempotency('github:1', 'req-1', fp1, T0 + 10, 3600)).toEqual({
+        outcome: 'replay',
+        sandboxId: 'sbx-created-1',
+      });
+      expect(await store.claimIdempotency('github:1', 'req-1', fp2, T0 + 10, 3600)).toEqual({
+        outcome: 'conflict',
+      });
+
+      // Releasing a pending claim lets a subsequent retry re-claim cleanly; releasing a completed
+      // claim is a no-op.
+      await store.releaseIdempotency('github:1', 'req-1', fp1);
+      expect(await store.claimIdempotency('github:1', 'req-1', fp1, T0 + 10, 3600)).toEqual({
+        outcome: 'replay',
+        sandboxId: 'sbx-created-1',
+      });
+
+      await store.releaseIdempotency('github:2', 'req-1', fp2);
+      expect(await store.claimIdempotency('github:2', 'req-1', fp2, T0 + 10, 3600)).toEqual({
+        outcome: 'claimed',
+      });
+
+      // Once TTL elapses, the key can be claimed anew even with a new payload.
+      expect(await store.claimIdempotency('github:1', 'req-1', fp2, T0 + 3601, 3600)).toEqual({
+        outcome: 'claimed',
+      });
+      await done();
+    });
+    it('steps over a pending claim its holder never finished, but replays a completed one (#1094)', async () => {
+      const { store, done } = await make();
+      // The holder died between claim and complete: nothing ever releases or completes the claim,
+      // so only its own short TTL frees the key.
+      expect(await store.claimIdempotency('github:1', 'lost', 'fp', T0, 60)).toEqual({
+        outcome: 'claimed',
+      });
+      expect(await store.claimIdempotency('github:1', 'lost', 'fp', T0 + 59, 60)).toEqual({
+        outcome: 'in_flight',
+      });
+      expect(await store.claimIdempotency('github:1', 'lost', 'fp', T0 + 60, 60)).toEqual({
+        outcome: 'claimed',
+      });
+      // Completion gives the key its own, longer TTL: it outlives the pending one.
+      expect(await store.claimIdempotency('github:1', 'done', 'fp', T0, 60)).toEqual({
+        outcome: 'claimed',
+      });
+      await store.completeIdempotency('github:1', 'done', 'fp', 'sbx-done', T0 + 5, 86_400);
+      expect(await store.claimIdempotency('github:1', 'done', 'fp', T0 + 3600, 60)).toEqual({
+        outcome: 'replay',
+        sandboxId: 'sbx-done',
+      });
+      await done();
+    });
+    it('extends only a live pending claim with its fingerprint: the holder heartbeat (#1094)', async () => {
+      const { store, done } = await make();
+      expect(await store.refreshIdempotency('github:1', 'k', 'fp', T0, 60)).toBe(false); // no claim
+      await store.claimIdempotency('github:1', 'k', 'fp', T0, 60);
+      expect(await store.refreshIdempotency('github:1', 'k', 'other', T0 + 30, 60)).toBe(false);
+      expect(await store.refreshIdempotency('github:1', 'k', 'fp', T0 + 30, 60)).toBe(true);
+      // Renewed at +30, so it holds to +90 rather than the claim's +60.
+      expect(await store.claimIdempotency('github:1', 'k', 'fp', T0 + 75, 60)).toEqual({
+        outcome: 'in_flight',
+      });
+      expect(await store.claimIdempotency('github:1', 'k', 'fp', T0 + 90, 60)).toEqual({
+        outcome: 'claimed',
+      });
+      // A lapsed claim is not brought back, and a completed one is left as it is.
+      await store.claimIdempotency('github:1', 'lapsed', 'fp', T0, 60);
+      expect(await store.refreshIdempotency('github:1', 'lapsed', 'fp', T0 + 60, 60)).toBe(false);
+      await store.claimIdempotency('github:1', 'c', 'fp', T0, 60);
+      await store.completeIdempotency('github:1', 'c', 'fp', 'sbx-c', T0, 86_400);
+      expect(await store.refreshIdempotency('github:1', 'c', 'fp', T0 + 1, 60)).toBe(false);
+      expect(await store.claimIdempotency('github:1', 'c', 'fp', T0 + 3600, 60)).toEqual({
+        outcome: 'replay',
+        sandboxId: 'sbx-c',
       });
       await done();
     });

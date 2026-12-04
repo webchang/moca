@@ -7,9 +7,9 @@ sidebar_position: 8
 > **Preview.** The sandbox service is implemented, but not yet declared Stable; interfaces and
 > limits may change.
 
-> **Experimental.** Lease mode is new in v0.11.0 and off unless your deployment's operator turns
-> it on. `lease` may be offered as an experiment; `lease+processes` stays off until its security
-> review is signed off. See [Known limits](#known-limits).
+> **Level 1 allowed by default from v0.12.0.** A deployment allows `lease` unless its operator
+> turns it off; a sandbox still runs `per-exec` until you pick a lease mode. `lease+processes`
+> stays off until its security review is signed off. See [Known limits](#known-limits).
 
 By default a sandbox runs **per-exec**: every command gets a fresh VM, and only `/workspace` carries
 over. A **lease mode** keeps the guest between commands instead, so the page cache stays warm, and
@@ -22,7 +22,7 @@ over. A **lease mode** keeps the guest between commands instead, so the page cac
 | `lease+processes` | as `lease`, plus **tracked processes** you start with `mocactl sbx proc start`, which outlive the command that started them                        |
 
 **The deployment decides which modes you may pick.** `per-exec` is always allowed; a deployment
-allows only `per-exec` unless its operator lists more (`SBX_MODES_ALLOWED`, in
+allows `per-exec` and `lease` unless its operator lists otherwise (`SBX_MODES_ALLOWED`, in
 [the install reference](../../operate/sandbox-service/install.md)). Picking a mode it does not allow is refused (`mode_not_allowed`).
 
 ## Create a sandbox in a lease mode
@@ -40,6 +40,14 @@ accepted only from a terminal.
 default applies (300 s); a deployment caps what you may set (1800 s unless its operator changed
 `SBX_IDLE_CEILING_S`). When the lease ends, the next command starts a new guest: `/workspace` is
 kept, everything else in the guest is gone.
+
+**`--cache-drop` sets how long the lease waits before its guest drops its page cache.** After that
+many seconds without a command, the guest lets go of the files it has read, and the next command
+reads them again from the host's cache. A longer delay suits a workload that pauses often and
+rereads large files; a shorter one frees memory sooner. Without the flag, the worker's applies (30 s
+unless its operator changed it). You may set 30 s up to the deployment's cap (1800 s unless its
+operator changed `SBX_LEASE_CACHE_DROP_CEILING_S`); a worker with the drop turned off ignores it.
+`sbx mode` keeps the current value unless you give `--cache-drop`.
 
 ## Check and change the mode
 
@@ -102,7 +110,7 @@ mocactl sbx proc stop web                                          # TERM, then 
 
 ## Known limits
 
-Lease mode is experimental in v0.11.0:
+What lease mode does not do yet:
 
 - **Cancelling a running command ends the lease on an older snapshot.** If your operator's golden
   snapshot was built before v0.12.0 and you or your agent abort a command (Ctrl-C), the lease ends
@@ -111,7 +119,8 @@ Lease mode is experimental in v0.11.0:
   (`lease+processes`) still ends the lease.
 - **A lease holds its guest's memory while it lives**, including files it has read, on a snapshot
   built before v0.12.0. From v0.12.0 the guest lets go of cached files after the lease has been idle
-  for a while (30 s by default), and the next command reads them again from the host's cache. Your
+  for a while (30 s by default, or `--cache-drop`), and the next command reads them again from the
+  host's cache. Your
   operator may keep the idle timeout short, or the mode off, on a busy host.
 - **At most 4 tracked processes** run at once at `lease+processes`, unless your operator changed it.
 

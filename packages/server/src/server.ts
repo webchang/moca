@@ -144,6 +144,12 @@ export async function resetTurnRegistryForTests(): Promise<void> {
   registry = undefined;
   await r?.close();
 }
+/**
+ * Attach streams this worker follows (#478), for the advisory `stats` row. Reads the memo rather
+ * than `turnRegistry()`: the stats timer must not be what opens a Redis connection on a worker that
+ * has served no turn.
+ */
+export const attachReaderCount = (): number => registry?.attachReaders() ?? 0;
 /** Worker exit (§5.5): end every detached turn with a terminal frame before the process goes. */
 export async function abortDetachedTurns(reason: 'restarting'): Promise<void> {
   await registry?.abortAll(reason);
@@ -939,6 +945,20 @@ async function handleAttach(req: IncomingMessage, url: URL, res: ServerResponse)
     first = await withTimeout(gen.next(), registryTimeoutMs());
   } catch (err) {
     if (err instanceof Error && err.name === 'TurnNotFoundError') return turnNotFound(res);
+    // #478: too many attach streams. The process cap is someone else's load, so "come back later":
+    // 503 with Retry-After, like every other transient harness fault. The per-session cap is this
+    // client's own doing, so 429. Not logged -- the refusal is the defence, and one line per refused
+    // attempt would hand the caller a second amplification.
+    // shortcut: mocactl retries a 0-frame 503 only when it expected no open turn
+    // (session-manager.ts `expectOpen`), so resuming a session whose turn is open shows the error
+    // instead of retrying. Pre-existing for any 503 there; widen that case when it is fixed.
+    if (err instanceof Error && err.name === 'AttachLimitError') {
+      const session = (err as { scope?: string }).scope === 'session';
+      res
+        .writeHead(session ? 429 : 503, retryHeaders())
+        .end(JSON.stringify({ error: session ? 'attach_limit' : 'attach_unavailable' }));
+      return;
+    }
     if (!ac.signal.aborted) logTurnRouteError('attach', sessionId, err);
     // A timed-out read is still pending: once it lands, stop following and close its connection
     // (return() queues behind the pending next()).
@@ -1154,6 +1174,23 @@ async function handleRunLeafParsed(
     return;
   }
   if (rejectInvalidConfigRef(body, res)) return;
+  // #459: an authenticated run takes its bundle from the credential exchange, not from the body.
+  // A leaf and a /v1/turn turn of one session share the overlay link `/workspace/leaves/<sid>/.sh-config`
+  // (leafConfigDir, repointed with `ln -sfn`), so two digests for one session repoint it under the
+  // other's feet. The exchange's value is the session's own; a body value that disagrees is REFUSED
+  // rather than silently dropped the way /v1/turn drops it, because resolvePromotedConfig is keyed by
+  // digest with no subject scoping -- naming someone else's digest is a cross-tenant read, and #222
+  // showed that silently running with the wrong config is the worse failure. Unauthenticated /runs is
+  // unchanged: it has no exchange to take a value from. `null` is absent here, as it is for
+  // configRefValid and the leaf -- only a value that NAMES a different bundle is a conflict, and
+  // configRefValid accepts any non-blank string, so the comparison trims: a padded copy-paste of the
+  // session's own digest is the same bundle, and the override below replaces it with the exact value.
+  const named = body.configRef !== undefined && body.configRef !== null;
+  if (auth && named && body.configRef.trim() !== auth.configRef) {
+    res.writeHead(400, JSON_HEADERS).end(JSON.stringify({ error: 'configRef_conflict' }));
+    return;
+  }
+  if (auth?.configRef) body = { ...body, configRef: auth.configRef };
   body = await resolveRunWorkload(body, auth, res);
   if (!body) return;
 
@@ -1297,10 +1334,12 @@ async function handleLeafStatus(url: URL, res: ServerResponse): Promise<void> {
 
 // Pre-rename wire paths kept as aliases (issue #37). The public execution route is now the
 // industry-standard "run" noun (`/runs`); the internal `runLeaf`/`LeafEnvelope` vocabulary is
-// unchanged. Aliases warn once per path and are removed in a later release.
+// unchanged. Aliases warn once per path and are removed in a later release. The warning names the
+// CANONICAL /v1 route, not the unversioned alias of it: a caller migrating off a path that will be
+// removed should land on the one new features are added to (#508).
 const DEPRECATED_ROUTE_ALIASES: Record<string, string> = {
-  '/run-leaf': '/runs',
-  '/run-leaf/status': '/runs/status',
+  '/run-leaf': '/v1/runs',
+  '/run-leaf/status': '/v1/runs/status',
 };
 const warnedDeprecatedRoutes = new Set<string>();
 function warnDeprecatedRoute(oldPath: string): void {
@@ -1334,10 +1373,13 @@ export function handler(req: IncomingMessage, res: ServerResponse): void {
     return;
   }
 
-  // Run-status endpoint: canonical `/runs/status`, plus the deprecated `/run-leaf/status` alias.
+  // Run-status endpoint: canonical `/v1/runs/status` (#508), the supported unversioned
+  // `/runs/status`, and the deprecated `/run-leaf/status`. Prefix matches: all three take a query.
   if (
     req.method === 'GET' &&
-    (url.startsWith('/runs/status') || url.startsWith('/run-leaf/status'))
+    (url.startsWith('/v1/runs/status') ||
+      url.startsWith('/runs/status') ||
+      url.startsWith('/run-leaf/status'))
   ) {
     if (url.startsWith('/run-leaf/status')) warnDeprecatedRoute('/run-leaf/status');
     // The authorization check runs inside an async function whose promise is caught, like every
