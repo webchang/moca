@@ -27,11 +27,12 @@ advice in the deploy README and not tested. If `SH_WORKERS` were unset, W would 
 | Each sandbox              | 10m / 64Mi       | memory 512Mi               |
 | ghostunnel (OpenShift)    | 10m / 32Mi       | memory 64Mi                |
 
-The control plane's 512Mi carries no `--max-old-space-size`, so its heap ceiling is V8's default, about 259 MiB in that
-container. A burst of concurrent sandbox creates has exhausted it and crashed the pod (rossoctl/moca#1094). An SBX
-deployment raises both with `SBX_CP_MEMORY_MI` (and `SBX_CP_HEAP_MI`) in `deploy/sbx/setup.sh`
-([Install the sandbox service](../sandbox-service/install.md)); other overlays set the limit and `NODE_OPTIONS`
-together in a patch.
+The control plane's heap ceiling is set by `scripts/node-heap-entrypoint.sh` to 3/4 of its memory limit (#1100), about
+384 MiB under the base 512Mi; before that it was V8's default, about 259 MiB, which a burst of concurrent sandbox
+creates exhausted (rossoctl/moca#1094). The control plane also refuses creates past `SH_SANDBOX_MAX_CONCURRENT_CREATES`
+(default 16) with `503 server_busy` (#1101). An SBX deployment raises the limit with `SBX_CP_MEMORY_MI` (and the heap
+with `SBX_CP_HEAP_MI`) in `deploy/sbx/setup.sh`, and the create cap with `SBX_MAX_CONCURRENT_CREATES`
+([Install the sandbox service](../sandbox-service/install.md)); other overlays set the limit in a patch.
 
 ## Adding capacity
 
