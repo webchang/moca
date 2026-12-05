@@ -20,7 +20,8 @@
 # is the microvm-worker SBX0's workers run, never deploy/microvm's /usr/local/bin one, so SBX0 beside
 # a P4 worker never runs or replaces the binary that one runs; a missing one is refused before systemd.
 # The worker's guest RAM (SH_GUEST_RAM_MB) is the snapshot's (guest_ram_mb in its manifest.json), and
-# --budget-mb must hold one session of it.
+# --budget-mb must hold one session of it; without it the budget is 8192 MiB, or one session's
+# minimum when that is larger (a guest over 2357 MiB), and the install says which.
 #
 # A re-install restarts the worker, and a restart ends what it runs: the reaper kills every VM in its
 # slice, and the next start ends every open lease as worker_restart. So a re-install of an active
@@ -171,12 +172,12 @@ die() { echo "deploy/sbx/install-host.sh: $*" >&2; exit 1; }
 
 env_value() { (grep -E "^$1=" "$2" 2>/dev/null || true) | tail -1 | cut -d= -f2-; }
 
-BUNDLE='' SNAPSHOT='' BUDGET_MB="$DEFAULT_BUDGET_MB" FORCE='' UNINSTALL='' KEEP_SHARED='' UNINSTALL_SHARED='' JANITOR='' UNINSTALL_JANITOR='' NO_EGRESS='' EGRESS_BUNDLE='' UNINSTALL_EGRESS='' EGRESS_CA_OUT=''
+BUNDLE='' SNAPSHOT='' BUDGET_MB="$DEFAULT_BUDGET_MB" BUDGET_GIVEN='' FORCE='' UNINSTALL='' KEEP_SHARED='' UNINSTALL_SHARED='' JANITOR='' UNINSTALL_JANITOR='' NO_EGRESS='' EGRESS_BUNDLE='' UNINSTALL_EGRESS='' EGRESS_CA_OUT=''
 parse_args() {
   while (($#)); do
     case "$1" in
     --snapshot) [[ $# -ge 2 ]] || die '--snapshot needs a value'; SNAPSHOT="$2"; shift 2 ;;
-    --budget-mb) [[ $# -ge 2 ]] || die '--budget-mb needs a value'; BUDGET_MB="$2"; shift 2 ;;
+    --budget-mb) [[ $# -ge 2 ]] || die '--budget-mb needs a value'; BUDGET_MB="$2" BUDGET_GIVEN=1; shift 2 ;;
     --uninstall) [[ $# -ge 2 ]] || die '--uninstall needs a worker id'; UNINSTALL="$2"; shift 2 ;;
     --keep-shared) KEEP_SHARED=1; shift ;;
     --uninstall-shared) UNINSTALL_SHARED=1; shift ;;
@@ -417,13 +418,18 @@ snapshot_guest_ram_mb() {
 # sizes admission and each VM's cgroup by SH_GUEST_RAM_MB (the unit's 256 otherwise), which nothing
 # checks against the snapshot. And the budget must hold one session: the VM it runs on plus its
 # standbys (SH_STANDBY_DEPTH), each the guest RAM plus the VMM's fixed overhead
-# (vmpool.DefaultVMOverheadBytes), over the unit's SH_MEMORY_RESERVE_MB.
+# (vmpool.DefaultVMOverheadBytes), over the unit's SH_MEMORY_RESERVE_MB. Without --budget-mb, a
+# default too small for that is raised to it, saying so; an explicit --budget-mb is never raised.
 check_snapshot_ram() {
   local m="$SBX_SRV/snapshots/$SNAPSHOT/manifest.json" need
   W_GUEST_MB="$(snapshot_guest_ram_mb "$SNAPSHOT")"
   [[ "$W_GUEST_MB" =~ ^[1-9][0-9]*$ ]] ||
     die "snapshot $SNAPSHOT has no guest_ram_mb in $m: rebuild it with deploy/microvm/build-snapshot.sh"
   need=$(((W_GUEST_MB + VM_OVERHEAD_MB) * (1 + STANDBY_DEPTH) + MEMORY_RESERVE_MB))
+  if [[ -z "$BUDGET_GIVEN" ]] && ((BUDGET_MB < need)); then
+    BUDGET_MB=$need
+    log "--budget-mb not given: using $need MiB, the minimum for one session of guest $W_GUEST_MB MiB (default $DEFAULT_BUDGET_MB)"
+  fi
   ((BUDGET_MB >= need)) ||
     die "--budget-mb $BUDGET_MB cannot hold one session of snapshot $SNAPSHOT (guest $W_GUEST_MB MiB): it needs at least $need MiB ((guest + $VM_OVERHEAD_MB) x (1 + $STANDBY_DEPTH standbys) + the $MEMORY_RESERVE_MB reserve)"
 }
@@ -845,8 +851,11 @@ clear_boot_marker() {
 # The record must name this worker: a bundle of another worker is refused here, before anything is
 # written, rather than left to crash-loop. No record (a snapshot built without template-build.sh):
 # no check, as before. Sets W_RECORD and W_TEMPLATE (empty without a record).
+# A record whose spec has egress false (a template with no network, e.g. a benchmark's, X11) needs
+# --no-egress: without it the worker would get this host's egress allowlist (M15). A record with
+# egress true installed with --no-egress is allowed (its sandboxes have no network) and logged.
 check_template_record() {
-  local rec="$SBX_SRV/templates/$SNAPSHOT.json" tid worker
+  local rec="$SBX_SRV/templates/$SNAPSHOT.json" tid worker egress
   W_RECORD='' W_TEMPLATE=''
   [[ -e "$rec" ]] || return 0
   command -v jq >/dev/null || die "needs jq on PATH to read the template record $rec"
@@ -856,6 +865,12 @@ check_template_record() {
   [[ "$tid" =~ ^[A-Za-z0-9._-]+$ ]] || die "$rec has no valid template id"
   [[ "$worker" == "$1" ]] ||
     die "the template record $rec is for worker ${worker:-<none>}, not this bundle's $1: pass the bundle of $worker, or the snapshot of $1"
+  # `has` rather than `//`: jq's `//` treats false as absent.
+  egress="$(jq -r 'if has("egress") then (.egress | tostring) else "" end' "$rec")"
+  [[ "$egress" != false || -n "$NO_EGRESS" ]] ||
+    die "the template record $rec has egress false (no network): install it with --no-egress, or the worker gets this host's egress allowlist"
+  [[ "$egress" != true || -z "$NO_EGRESS" ]] ||
+    log "template $tid has egress true, but --no-egress installs it without guest egress: its sandboxes have no network"
   W_RECORD="$rec" W_TEMPLATE="$tid"
 }
 

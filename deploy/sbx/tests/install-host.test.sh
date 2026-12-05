@@ -203,6 +203,23 @@ rm -rf "$SBX_SRV/templates" "$SBX_SRV/snapshots/py-tools-0123456789ab"
 cat "$TMP/mock.kept" >"$MOCK_LOG"
 pass "a snapshot's template record is wired into the worker env (SH_TEMPLATE_RECORD, SANDBOX_TEMPLATE); another worker's is refused"
 
+# A record with egress false (a template with no network, X11) must be installed with --no-egress
+# (M15): without it the worker would get the host's egress allowlist. Refused before anything is
+# written. With --no-egress it installs, with no egress socket in its env.
+cp "$MOCK_LOG" "$TMP/mock.kept"; : >"$MOCK_LOG"
+snap nonet-0123456789ab && mkdir -p "$SBX_SRV/templates"
+printf '{"schema":"moca-sbx-template/1","id":"nonet","worker":"sbx_nonet_0123456789ab","snapshot":"nonet-0123456789ab","egress":false}\n' \
+  >"$SBX_SRV/templates/nonet-0123456789ab.json"
+! bash "$INSTALL" "$(bundle sbx_nonet_0123456789ab)" --snapshot nonet-0123456789ab >"$TMP/out" 2>&1 || fail 'installed an egress-false template without --no-egress'
+grep -q 'has egress false (no network): install it with --no-egress' "$TMP/out" || fail 'the egress refusal does not say why'
+[[ ! -e "$SBX_ENV_DIR/workers/sbx_nonet_0123456789ab.env" ]] && ! grep -q systemctl "$MOCK_LOG" || fail 'wrote or touched systemd before refusing the egress mismatch'
+bash "$INSTALL" "$(bundle sbx_nonet_0123456789ab)" --snapshot nonet-0123456789ab --no-egress >"$TMP/out" 2>&1 || fail "install the egress-false template with --no-egress: $(cat "$TMP/out")"
+! grep -q '^MOCA_EGRESS_CONTROL_SOCK=' "$SBX_ENV_DIR/workers/sbx_nonet_0123456789ab.env" || fail 'an egress-false worker got the egress control socket'
+bash "$INSTALL" --uninstall sbx_nonet_0123456789ab >"$TMP/out" 2>&1 || fail 'uninstall the egress-false worker'
+rm -rf "$SBX_SRV/templates" "$SBX_SRV/snapshots/nonet-0123456789ab"
+cat "$TMP/mock.kept" >"$MOCK_LOG"
+pass "a template record with egress false needs --no-egress (M15): refused without it, installed with it and no egress socket"
+
 # A worker installed before the digest-keyed jail had $SBX_SRV/jail/<id>. A reinstall and an uninstall
 # remove that worker's own old jail (its hard-linked files stay) and say so; another worker's is kept.
 legacy_jail() { # legacy_jail ID: an old jail with a VM chroot holding a hard link to a workspace file
@@ -1084,6 +1101,26 @@ for case in field file; do
   ! grep -q systemctl "$MOCK_LOG" || fail "touched systemd before refusing no guest_ram_mb ($case)"
 done
 pass "the worker's SH_GUEST_RAM_MB is its snapshot's guest_ram_mb; a manifest without it, or a budget below one session, is refused"
+
+# Without --budget-mb the budget is the larger of the 8192 default and one session's minimum, and the
+# install says which: a 3072 MiB guest gets (3072 + 32) x 3 + 1024 = 10336, a 2048 MiB guest 8192 as
+# before. An explicit --budget-mb is never raised: one below the minimum is refused as above.
+snap mid 3072
+bash "$INSTALL" "$(bundle sbx_mid)" --snapshot mid >"$TMP/out" 2>&1 || fail 'a 3072 MiB snapshot without --budget-mb was refused'
+grep -qx 'SH_MAX_COMMITTED_MB=10336' "$SBX_ENV_DIR/workers/sbx_mid.env" || fail 'the 3072 MiB worker budget is not the 10336 MiB minimum'
+grep -qxF -- '==> --budget-mb not given: using 10336 MiB, the minimum for one session of guest 3072 MiB (default 8192)' "$TMP/out" ||
+  fail 'the install does not say which budget it chose'
+snap two 2048
+bash "$INSTALL" "$(bundle sbx_two)" --snapshot two >"$TMP/out" 2>&1 || fail 'install a 2048 MiB snapshot without --budget-mb'
+grep -qx 'SH_MAX_COMMITTED_MB=8192' "$SBX_ENV_DIR/workers/sbx_two.env" || fail 'the 2048 MiB worker budget is not the 8192 default'
+! grep -q 'budget-mb not given' "$TMP/out" || fail 'the default 8192 budget was reported as chosen'
+for w in sbx_mid sbx_two; do bash "$INSTALL" --uninstall "$w" >"$TMP/out" 2>&1 || fail "uninstall $w"; done
+: >"$MOCK_LOG"
+! bash "$INSTALL" "$(bundle sbx_mid)" --snapshot mid --budget-mb 8192 >"$TMP/out" 2>&1 || fail 'raised an explicit --budget-mb 8192 for a 3072 MiB guest'
+grep -qF -- '--budget-mb 8192 cannot hold one session of snapshot mid (guest 3072 MiB): it needs at least 10336 MiB' "$TMP/out" ||
+  fail 'the explicit budget refusal does not name the 10336 MiB need'
+! grep -q systemctl "$MOCK_LOG" || fail 'touched systemd before refusing an explicit small budget'
+pass 'without --budget-mb the budget is max(8192, one session) and the install says so; an explicit one too small is refused, never raised'
 
 # SBX_WORKER_BIN: the unit runs that binary (never deploy/microvm's /usr/local/bin/microvm-worker),
 # and a missing one is refused before systemd is touched.

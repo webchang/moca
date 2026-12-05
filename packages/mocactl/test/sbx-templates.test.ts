@@ -121,10 +121,89 @@ describe('sbx templates: readiness and tags', () => {
       }),
     });
     expect(await w.run(['templates', 'ls'])).toBe(0);
-    expect(w.out()).toContain(
-      'ID         READINESS  TAGS            DESCRIPTION\n' +
-        'my-python  active     default,stable  Python 3.12\n' +
-        'node22     unknown    default         Node 22\n',
+    expect(w.out()).toBe(
+      'ID         ONBOARDING  READINESS  TAGS            DESCRIPTION\n' +
+        'my-python  registered  active     default,stable  Python 3.12\n' +
+        'node22     registered  unknown    default         Node 22\n',
+    );
+  });
+
+  it('shows a template not yet usable by its onboarding, and why one that ended badly did', async () => {
+    const ended = { readiness: null, tags: {} };
+    const w = world({
+      'GET /v1/templates': () => ({
+        status: 200,
+        body: {
+          templates: [
+            template({
+              id: 'mrw-2g',
+              description: 'Remote worker, 2 GiB',
+              onboarding: 'failed',
+              ...ended,
+              // Oldest first, so the hint is seen to follow createdAt, not the list's order.
+              builds: [
+                build({
+                  status: 'failed',
+                  readiness: null,
+                  createdAt: 1_800_000_000,
+                  reason: { message: 'pull_failed: could not pull', step: 'pull' },
+                }),
+                build({
+                  status: 'failed',
+                  readiness: null,
+                  createdAt: 1_800_000_100,
+                  reason: { message: 'build_failed: guest agent never reachable', step: 'build' },
+                }),
+              ],
+            }),
+            template({
+              id: 'strict',
+              onboarding: 'rejected',
+              ...ended,
+              builds: [
+                build({
+                  status: 'rejected',
+                  readiness: null,
+                  reason: { message: 'not a trusted gate record', rule: 'X1.trusted' },
+                }),
+              ],
+            }),
+            // Cancelled by its owner: failed, with the reason the control plane records for a
+            // cancel (step `cancelled`, which names no step a build reached).
+            template({
+              id: 'gone',
+              onboarding: 'failed',
+              ...ended,
+              builds: [
+                build({
+                  status: 'failed',
+                  readiness: null,
+                  reason: { message: 'cancelled by github:1', step: 'cancelled' },
+                }),
+              ],
+            }),
+            template({
+              id: 'slow',
+              onboarding: 'building',
+              ...ended,
+              builds: [build({ status: 'building', readiness: null })],
+            }),
+          ],
+          hosts: [],
+        },
+      }),
+    });
+    expect(await w.run(['templates', 'ls'])).toBe(0);
+    expect(w.out()).toBe(
+      'ID      ONBOARDING  READINESS  TAGS  DESCRIPTION\n' +
+        'mrw-2g  failed      -          -     Remote worker, 2 GiB\n' +
+        'strict  rejected    -          -     Python 3.12\n' +
+        'gone    failed      -          -     Python 3.12\n' +
+        'slow    building    -          -     Python 3.12\n' +
+        '\n' +
+        'mrw-2g: build failed at build (mocactl sbx templates show mrw-2g)\n' +
+        'strict: build rejected by rule X1.trusted (mocactl sbx templates show strict)\n' +
+        'gone: build cancelled (mocactl sbx templates show gone)\n',
     );
   });
 
@@ -143,9 +222,9 @@ describe('sbx templates: readiness and tags', () => {
     });
     expect(await w.run(['templates', 'ls'])).toBe(0);
     expect(w.out()).toBe(
-      'ID                         READINESS  TAGS     DESCRIPTION\n' +
-        'my-python                  inactive   -        Python 3.12\n' +
-        'a-much-longer-template-id  -          default  Python 3.12\n',
+      'ID                         ONBOARDING  READINESS  TAGS     DESCRIPTION\n' +
+        'my-python                  registered  inactive   -        Python 3.12\n' +
+        'a-much-longer-template-id  registered  -          default  Python 3.12\n',
     );
     const empty = world({
       'GET /v1/templates': () => ({ status: 200, body: { templates: [], hosts: [] } }),
@@ -1078,38 +1157,154 @@ describe('sbx quota, policy', () => {
     expect(JSON.parse(w.out())).toEqual(q);
   });
 
-  it('policy: each profile, the registries, the quotas and the digest', async () => {
+  it('policy: the profiles as a table, the rules they require, the registries, the quota', async () => {
     const w = world({ 'GET /v1/policy': () => ({ status: 200, body: policyView() }) });
     expect(await w.run(['policy'])).toBe(0);
-    expect(w.out()).toMatch(
-      /^base +\(default\) guest <= 16384 MiB, vcpus <= 8, workspace <= 16384 MiB; egress allowed; requires nothing$/m,
+    expect(w.out()).toBe(
+      [
+        'PROFILE         GUEST MiB  VCPUS  WORKSPACE MiB  EGRESS   GATE RECORD    REQUIRES',
+        'base (default)  <= 16384   <= 8   <= 16384       allowed  none           -',
+        'benchmark       = 4096     = 2    <= 8192        no       admin-trusted  X1 X10 X11 X12 X14 X15',
+        '',
+        'X1   the image passed its gate in full',
+        "X10  the spec names the image's gate record (source_record_digest)",
+        'X11  no network (egress false)',
+        'X12  git commits stay refused in the guest',
+        "X14  the probe's expected output was measured on this image",
+        "X15  size exactly the profile's",
+        '',
+        'Images',
+        "  without a registry host  team/image@sha256:...  pulled from the build host's own registry (set by the operator)",
+        '  other registries         no explicit container registries allowed',
+        '',
+        'Default quota per user  templates 100, builds queued 10, active 8, owned not set; sbx quota shows yours',
+        'Trusted gate records    0',
+        '',
+      ].join('\n'),
     );
-    expect(w.out()).toMatch(
-      /^benchmark +guest <= 4096 MiB.*\(exactly 4096 MiB, 2 vCPUs\); no egress; requires X1 X10 X11 X12 X14 X15$/m,
-    );
-    expect(w.out()).toContain('registries <default>\n');
-    expect(w.out()).toContain(
-      'trusted gate records 0; quota templates 100, builds queued 10, active 8, ' +
-        'owned not set (sbx quota shows the limit in force)\n',
-    );
-    const q = { templates: 100, buildsQueued: 10, active: 8, owned: 200 };
-    const w2 = world({
-      'GET /v1/policy': () => ({ status: 200, body: policyView({ quota: q }) }),
-    });
-    expect(await w2.run(['policy'])).toBe(0);
-    expect(w2.out()).toContain(
-      'trusted gate records 0; quota templates 100, builds queued 10, active 8, owned 200\n',
-    );
+    // The digests only with --verbose: an admin's compare-and-set reads the digest, a user rarely.
+    expect(w.out()).not.toContain('sha256:ddd');
     // #1066: the maintenance line only while it is set, so a create's 503 has a name here.
     expect(w.out()).not.toContain('maintenance');
-    const w3 = world({
-      'GET /v1/policy': () => ({ status: 200, body: policyView({ maintenance: true }) }),
-    });
-    expect(await w3.run(['policy'])).toBe(0);
-    expect(w3.out()).toContain('maintenance ON: new sandboxes and activations are refused');
-    expect(w.out()).toContain(`policy sha256:${'d'.repeat(64)} (record sha256:${'e'.repeat(64)})`);
     expect(await w.run(['policy', '--json'])).toBe(0);
-    expect(JSON.parse(w.out()).digest).toBe(`sha256:${'d'.repeat(64)}`);
+    expect(JSON.parse(w.out())).toEqual(policyView());
+  });
+
+  it('policy --verbose: adds the digest and the provenance record', async () => {
+    const q = { templates: 100, buildsQueued: 10, active: 8, owned: 200 };
+    const w = world({
+      'GET /v1/policy': () => ({ status: 200, body: policyView({ quota: q }) }),
+    });
+    expect(await w.run(['policy', '--verbose'])).toBe(0);
+    expect(w.out()).toContain(
+      'Default quota per user  templates 100, builds queued 10, active 8, owned 200; sbx quota shows yours\n' +
+        'Trusted gate records    0\n' +
+        `Policy digest           sha256:${'d'.repeat(64)}\n` +
+        `Policy record           sha256:${'e'.repeat(64)}\n`,
+    );
+    expect(await w.run(['ls', '--verbose'])).toBe(2);
+    expect(w.err()).toContain('sbx: --verbose only applies to policy');
+  });
+
+  it('policy: maintenance first; self-attested profiles; named registries and repositories', async () => {
+    const envelope = {
+      maxGuestMb: 4096,
+      maxVcpus: 2,
+      maxWorkspaceMb: 8192,
+      exact: { guestMb: 4096, vcpus: 2 },
+    };
+    const w = world({
+      'GET /v1/policy': () => ({
+        status: 200,
+        body: policyView({
+          maintenance: true,
+          profiles: {
+            'general-self': {
+              requires: ['X1', 'X10', 'X12', 'X14', 'X15'],
+              selfAttest: true,
+              selfAttestEgress: true,
+              envelope,
+            },
+            'quiet-self': { requires: ['X1', 'X99'], selfAttest: true, envelope },
+          },
+          defaultProfile: 'general-self',
+          allowedRegistries: ['GHCR.io', 'docker.io'],
+          allowedRepositories: { 'docker.io': ['library/python', 'library/*'] },
+        }),
+      }),
+    });
+    expect(await w.run(['policy'])).toBe(0);
+    const out = w.out();
+    expect(out.startsWith('maintenance ON: new sandboxes and activations are refused')).toBe(true);
+    expect(out).toMatch(
+      /^general-self \(default\) .* allowed +own ok \(private\) +X1 X10 X12 X14 X15$/m,
+    );
+    // A self-attested profile that does not allow egress takes it only with a trusted record.
+    expect(out).toMatch(/^quiet-self .* trusted record only +own ok \(private\) +X1 X99$/m);
+    // A rule this mocactl has no line for is listed all the same.
+    expect(out).toContain('X99  not described by this mocactl\n');
+    expect(out).toContain(
+      'Images\n' +
+        '  without a registry host  not allowed: name the registry host\n' +
+        '  ghcr.io                  every repository\n' +
+        '  docker.io                only library/python, library/*\n',
+    );
+  });
+
+  it('policy: no registry at all is one line, refusing every image', async () => {
+    const w = world({
+      'GET /v1/policy': () => ({
+        status: 200,
+        body: policyView({ allowedRegistries: [] }),
+      }),
+    });
+    expect(await w.run(['policy'])).toBe(0);
+    // Not "name the registry host" beside "no explicit registries": naming one admits nothing.
+    expect(w.out()).toContain(
+      '\nImages\n  not allowed: the policy lists no registries\n\nDefault quota per user',
+    );
+  });
+
+  it("policy: the build host's registry narrowed to some repositories, by a key in any case", async () => {
+    const w = world({
+      'GET /v1/policy': () => ({
+        status: 200,
+        body: policyView({
+          allowedRegistries: ['<default>'],
+          // Every key naming the registry, in any case, adds its list, as the control plane reads it.
+          allowedRepositories: { '<default>': ['team/*'], '<DEFAULT>': ['other/tool'] },
+        }),
+      }),
+    });
+    expect(await w.run(['policy'])).toBe(0);
+    expect(w.out()).toContain(
+      'Images\n' +
+        "  without a registry host  team/image@sha256:...  pulled from the build host's own registry (set by the operator); only team/*, other/tool\n" +
+        '  other registries         no explicit container registries allowed\n',
+    );
+  });
+
+  it('policy: a newline or tab in a server value stays inside its cell', async () => {
+    const envelope = { maxGuestMb: 1024, maxVcpus: 1, maxWorkspaceMb: 1024 };
+    const w = world({
+      'GET /v1/policy': () => ({
+        status: 200,
+        body: policyView({
+          profiles: { 'evil\nforged-profile': { requires: ['X1\n\tforged-rule'], envelope } },
+          defaultProfile: 'evil\nforged-profile',
+          allowedRegistries: ['<default>', 'reg\tistry.example.com'],
+          allowedRepositories: { 'reg\tistry.example.com': ['team/a\nforged-repo'] },
+        }),
+      }),
+    });
+    expect(await w.run(['policy'])).toBe(0);
+    const out = w.out();
+    // No value starts a line of its own, so none can pass for a row, a rule or a registry.
+    expect(out).not.toMatch(/^\s*forged/m);
+    expect(out).not.toContain('\t');
+    expect(out).toMatch(/^evil forged-profile \(default\) +<= 1024 .* X1 forged-rule$/m);
+    expect(out).toContain('X1 forged-rule  not described by this mocactl\n');
+    expect(out).toMatch(/^ {2}reg istry\.example\.com +only team\/a forged-repo$/m);
   });
 });
 
