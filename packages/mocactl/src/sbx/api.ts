@@ -6,12 +6,19 @@ export interface SbxTemplate {
   id: string;
   description: string;
   tools: string[];
+  /**
+   * How far the template is from usable (template lifecycle spec §3.3): `registered` once any build
+   * is, else its newest build's status; absent from an older control plane.
+   */
+  onboarding?: string | null;
   /** The default build's readiness (template lifecycle spec §3.3); absent from an older control plane. */
   readiness?: string | null;
   /** Why the default build is `unavailable` (template lifecycle spec §6.2); only then. */
   readinessReason?: SbxReadinessReason;
   /** tag -> build id; absent from an older control plane. */
   tags?: Record<string, string>;
+  /** Its builds, each with its status and, for one that ended badly, why; absent from an older one. */
+  builds?: SbxBuild[];
 }
 
 export interface SbxSandbox {
@@ -299,6 +306,10 @@ export interface SbxQuotaView {
 /** A policy profile (openapi Policy.profiles). */
 interface SbxProfile {
   requires: string[];
+  /** A gate record the policy does not trust passes for its submitter's own, private templates. */
+  selfAttest?: boolean;
+  /** On a self-attested record: whether spec.egress may be true. */
+  selfAttestEgress?: boolean;
   envelope: {
     maxGuestMb: number;
     maxVcpus: number;
@@ -314,6 +325,8 @@ export interface SbxPolicyView {
     profiles: Record<string, SbxProfile>;
     defaultProfile: string;
     allowedRegistries: string[];
+    /** Per registry (`<default>` too), the only repositories it admits; absent, every one. */
+    allowedRepositories?: Record<string, string[]>;
     trustedGateRecords: string[];
     quota: SbxQuota;
     /** The per-subject overrides (a quota write reads them, §5.2). */
