@@ -22,6 +22,7 @@ import {
   EXIT_BUSY,
   EXIT_KILLED,
   execFailed,
+  mintWaitOf,
   openExec,
   refusedBeforeStart,
   type ExecFactory,
@@ -162,7 +163,7 @@ export async function cmdRun(
 ): Promise<number> {
   let x;
   try {
-    x = await openExec(c, id, factory);
+    x = await openExec(c, id, factory, mintWaitOf(c));
   } catch (err) {
     return execFailed(c, err);
   }
@@ -174,7 +175,8 @@ export async function cmdRun(
     if (timeout !== undefined && cap !== undefined && timeout > cap) {
       c.io.err(
         `sbx: --timeout ${timeout}s is over what the sandbox token allows; running with ${cap}s ` +
-          `(the token's lifetime minus ${TOKEN_MARGIN_S}s)`,
+          `(the token's lifetime minus ${TOKEN_MARGIN_S}s); run a longer job in steps that save ` +
+          `their progress under /workspace`,
       );
       timeoutS = cap;
     }
@@ -292,7 +294,7 @@ export async function cmdPut(
   const parts = Math.max(1, Math.ceil(size / maxPart));
   let x;
   try {
-    x = await openExec(c, id, factory);
+    x = await openExec(c, id, factory, mintWaitOf(c));
   } catch (err) {
     return execFailed(c, err);
   }

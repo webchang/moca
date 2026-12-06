@@ -1,6 +1,6 @@
 # Self-serve templates without an operator: host-installed workers, memory allowances and system-wide templates — Design
 
-Version: 0.5 (draft for review) — December 5, 2026
+Version: 0.7 (draft for review) — December 6, 2026
 Status: Proposed.
 Milestone: **Template auto-install**, an increment of the
 [template lifecycle](2026-11-03-template-lifecycle-and-provenance-design.md), registered in
@@ -18,7 +18,11 @@ points: a full rollback of a failed install, `worker_tokens_off` read from the c
 setting, the bundle re-copy on upgrade, and `--memory-mib` on its own. v0.5 answers a fresh-session
 planning check: per-build snapshot and record names (§3.3), a rollout that ships the gate before the
 install (§8.3), the wanted answer's preemption semantics (§7.2), machine-readable report codes
-(§4.3), and where the work lands (§13).
+(§4.3), and where the work lands (§13). v0.6 moves the owners list to `GET /v1/template-owners`
+(§12 item 32), out of the template routes. v0.7 records what implementation settled: a sandbox on
+a build that a `--build-tag` rebuild superseded is refused (§3.3), only agents that advertise
+preemption are asked to make room (§7.2, §8.2), and `templates owners --enable` never lowers an
+allowance (§8.2) (§12 items 33-35).
 
 Builds on these, reusing them without redesign:
 
@@ -211,6 +215,11 @@ build from the first's snapshot.
   supersedes on the rebuild's `rebuildOf` link (which it already records at admission), with the
   same conditions otherwise (the old build still registered, no fresh host holding it). Its leases
   and tags move as today. This changes lifecycle design §6.1's rebuild rule for these builds only.
+  Its **sandboxes don't move**. Their records name the old build's worker, whose snapshot is gone,
+  and the rebuild runs under its own worker id with its own workspace root. Once the old worker is
+  not attached, the token mint for such a sandbox answers `410 template_retired`, naming the
+  rebuild (with `activity: false` too, and before §7.4's wait). The caller creates a new sandbox;
+  the old files stay in the old worker's workspace root on its host (§12 item 33).
 - Curated workers, and store builds made with auto-install off, keep their image-digest names.
 
 **Checked at registration**, when the feature is on (`SH_WORKER_TOKENS=1`): the control plane
@@ -535,7 +544,9 @@ that would fit nowhere even with every personal worker on its holders stopped is
 When a system-wide build fits on none of its holders, the control plane looks on those holders for
 **running personal workers** whose cost, added to the host's headroom, would let it fit. It picks
 the fewest workers it can, the most recently started first (they've had the least use of their
-cold start). It never picks:
+cold start). It only looks on holders whose agent reports `preempt: true` in its inventory's
+`limits` (an agent with this design's §7.3 call). A holder whose agent doesn't is never asked, and
+its workers don't count as room (§12 item 34). It never picks:
 
 - a system-wide or declared worker;
 - a personal worker held by a Moca Pi session (`sessionWorkers`, `holdPinnedWorker`): a session's
@@ -682,14 +693,18 @@ turning auto-install on also turns creation off for everyone an admin hasn't ena
      promotes the templates meant for everyone, or both. `templates owners --enable` writes an
      override for every listed owner that has none, at the allowance printed and with the
      default's three counters, as one compare-and-set per owner, and prints old -> new for each.
+     It skips an owner whose allowance already covers what they need, so it never lowers one
+     (§12 item 35).
   4. The operator sets `SBX_TEMPLATE_AUTO_INSTALL=1`, re-runs `setup.sh`, and **copies each
      regenerated host bundle** (`.generated/host-agent/<id>/`) to its template host, then restarts
      the agent's timers. `SBX_AGENT_INSTALL` lives in the host's own `host-agent.env`, which
      `setup.sh` doesn't reach: a host that keeps its old copy keeps `SBX_AGENT_INSTALL=0` and never
      installs, while the control plane has the feature on.
      Operator-installed workers keep running and keep their static tokens throughout.
-- **The wanted answer's `preempt`** is ignored by an older agent, so nothing is stopped and the
-  system-wide build waits, as today.
+- **An older agent** doesn't advertise `preempt` (§7.2), so its host is never asked to stop
+  anything, and its personal workers don't count as room. A system-wide build that only such a host
+  could make room for is refused `409 no_active_slot` with `Retry-After`, as today, and the
+  client retries.
 
 ### 8.3 Rollout
 
@@ -813,8 +828,8 @@ users until an admin promotes a template, and step 7 is the operator's opt-in.
 ## 12. Calls made in this design (for review)
 
 These were decided while writing, not discussed, except item 4, which the design's owner decided in
-review. Items 15-19 answer the first PR review, 20-26 the later ones, and 27-31 a fresh-session
-planning check.
+review. Items 15-19 answer the first PR review, 20-26 the later ones, 27-31 a fresh-session
+planning check, and 32 the plans' review.
 
 1. **Signed tokens over a control-plane-written Secret.** The control plane could instead write
    random tokens into a second Secret the relay mounts. That needs new Kubernetes write rights for
@@ -888,6 +903,21 @@ planning check.
     the next answer. Preemption also frees an active-limit slot, not only memory.
 31. **Any admin may enable users and promote templates**, as for quota writes today; neither is a
     policy widening.
+32. **The owners list is `GET /v1/template-owners`**, not `/v1/templates/owners` (decided by the
+    design's owner while planning). The router takes the first route that matches, and `owners` is
+    a valid template id, so a path under `/v1/templates/` would shadow a template of that name or
+    be shadowed by it.
+33. **A sandbox on a superseded build is refused, not moved** (§3.3). Moving its record to the
+    rebuild's worker would give it an empty workspace without saying so, since workspace roots are
+    per worker. A clear `410 template_retired` tells the user to create a new sandbox, and the old
+    files stay on the host. This only arises after a template's snapshot is lost from every host.
+34. **Only hosts that advertise preemption are asked** (§7.2). An ask to an older agent would never
+    be answered, and a sandbox's token mint waits on an asked worker (§7.4). An ask ages from the
+    first time it's listed: unanswered for 60 s, it stops counting, and the worker is backed off
+    as a busy one is.
+35. **`templates owners --enable` never lowers an allowance** (§8.2). It skips any owner who
+    already has an override, `memoryMib` or not, and any owner whose allowance already covers
+    what they need.
 
 ## 13. Where the work lands
 
@@ -900,7 +930,7 @@ updates the checkout); reinstalling an idle agent-installed worker when `worker-
 changes (record its sha256 in the manifest line, reinstall after `drain-if-idle`); a drain that
 undoes itself after 30 s if no stop follows; `RuntimeDirectory=` for the control socket in
 `sbx-worker@.service`; storing the token's `expiresAt` beside it for renewal; and the shape of
-`GET /v1/templates/owners` (admins only), which `mocactl sbx templates owners` calls. A demote or an
+`GET /v1/template-owners` (admins only, §12 item 32), which `mocactl sbx templates owners` calls. A demote or an
 ownership transfer that puts an owner over their allowance is allowed: running leases stay, and new
 activations are refused.
 
