@@ -4,7 +4,7 @@
 #
 #   sudo deploy/sbx/template-onboarding/template-build.sh SPEC --kernel PATH [--agent DIR] [--vmm firecracker]
 #                                     [--registry HOST] [--egress-ca PATH] [--gate-record FILE [--gate-commit SHA]]
-#                                     [--workspace-mb N] [--keep-image] [--force] [--allow-in-use]
+#                                     [--workspace-mb N] [--keep-image] [--force] [--allow-in-use] [--build-tag HEX12]
 #
 # The rule ids below (M3, X1, X5, X10, X12, X16) are governance/GATING-RULES.md's.
 #
@@ -27,7 +27,9 @@
 # install-host.sh sets the worker's SH_WORKSPACE_IMAGE_MB from it. A snapshot built at another size is
 # rebuilt. Not with --vmm cloud-hypervisor, whose /workspace is a virtio-fs directory. The spec's
 # workspace_mb (bounded by the profile's maxWorkspaceMb at create) sets it the same way; given both, they
-# must agree. (The gate still emulates the default 2048 MiB.)
+# must agree. With --gate-record, the size must be the one the gate emulated /workspace at (the record's
+# gate.workspace_mb; 2048 for a record without it), or the build refuses before any pull: re-gate at the
+# size (gate-image.py --workspace-mb N, or the contract's workspace_mb).
 #
 # --registry HOST pulls a spec image that names no registry (`team/image@sha256:...`, as image
 # builders write them so that no registry host is committed) from HOST. An image that names one
@@ -83,6 +85,12 @@
 # rebuilt: the same spec, CA, --vmm and --kernel (its sha256 in the manifest). --force rebuilds it,
 # and is needed after a change to the guest agent's source (--agent), which is not compared.
 #
+# --build-tag HEX12 (12 lowercase hex) takes the place of the digest's 12 hex in both names: the
+# snapshot is <id>-<HEX12> and the worker sbx_<id with - as _>_<HEX12>, so the names are per build,
+# not per image (self-serve templates design §3.3). The host agent passes it for a store build, once
+# auto-install is on; an operator never needs to. "Already built" then means the same build (the
+# same tag) again: two tags of one image are two snapshots, two records and two workers.
+#
 # A build that would replace the snapshot of a worker in use is refused (exit 1) before anything is pulled: the
 # worker's unit (sbx-worker@<worker>) is active (or activating, reloading or deactivating), or VMs run in its slice. VMs already running would keep their
 # hardlinks to the old files, but the worker restores every new VM from the snapshot directory by path, so it would
@@ -121,13 +129,13 @@ STANDBY_DEPTH=2 MEMORY_RESERVE_MB=1024 VM_OVERHEAD_MB=32
 log() { printf '==> %s\n' "$*"; }
 die() { echo "deploy/sbx/template-onboarding/template-build.sh: $*" >&2; exit 1; }
 usage() {
-  echo 'usage: template-build.sh SPEC --kernel PATH [--agent DIR] [--vmm firecracker|cloud-hypervisor] [--registry HOST] [--egress-ca PATH] [--gate-record FILE [--gate-commit SHA]] [--workspace-mb N] [--keep-image] [--force] [--allow-in-use]' >&2
+  echo 'usage: template-build.sh SPEC --kernel PATH [--agent DIR] [--vmm firecracker|cloud-hypervisor] [--registry HOST] [--egress-ca PATH] [--gate-record FILE [--gate-commit SHA]] [--workspace-mb N] [--keep-image] [--force] [--allow-in-use] [--build-tag HEX12]' >&2
   exit 2
 }
 spec_error() { echo "deploy/sbx/template-onboarding/template-build.sh: $SPEC: $*" >&2; exit 2; }
 
 SPEC='' KERNEL='' AGENT="$REPO_ROOT/remote-worker" VMM=firecracker REGISTRY='' EGRESS_CA='' KEEP_IMAGE='' FORCE='' ALLOW_IN_USE=''
-GATE_RECORD='' GATE_COMMIT='' WORKSPACE_MB=''
+GATE_RECORD='' GATE_COMMIT='' WORKSPACE_MB='' BUILD_TAG=''
 while (($#)); do
   case "$1" in
   --kernel) [[ $# -ge 2 ]] || usage; KERNEL="$2"; shift 2 ;;
@@ -141,6 +149,7 @@ while (($#)); do
   --keep-image) KEEP_IMAGE=1; shift ;;
   --force) FORCE=1; shift ;;
   --allow-in-use) ALLOW_IN_USE=1; shift ;;
+  --build-tag) [[ $# -ge 2 && "$2" =~ ^[0-9a-f]{12}$ ]] || { echo 'template-build.sh: --build-tag must be 12 lowercase hex' >&2; usage; }; BUILD_TAG="$2"; shift 2 ;;
   -h | --help) usage ;;
   -*) echo "template-build.sh: unknown argument $1" >&2; usage ;;
   *) [[ -z "$SPEC" ]] || usage; SPEC="$1"; shift ;;
@@ -228,6 +237,13 @@ if [[ -n "$GATE_RECORD" ]]; then
   [[ "$(jq -r '.gate.passed // false' "$GATE_RECORD")" == true ]] || spec_error "the gate record's gate did not pass (X1)"
   [[ "$(jq -r '.image.digest // empty' "$GATE_RECORD")" == "$DIGEST" ]] ||
     spec_error "the gate record is for image $(jq -r '.image.digest // "none"' "$GATE_RECORD"), not $DIGEST"
+  # The drive the gate emulated /workspace at must be the drive this build makes: a record from before
+  # gate-image.py wrote gate.workspace_mb was gated at the default 2048 MiB.
+  if [[ "$VMM" == firecracker ]]; then
+    GATED_WS="$(jq -r '.gate.workspace_mb // 2048' "$GATE_RECORD")"
+    [[ "$GATED_WS" == "${WORKSPACE_MB:-2048}" ]] ||
+      spec_error "the gate record was gated at a ${GATED_WS} MiB /workspace, but this build makes a ${WORKSPACE_MB:-2048} MiB drive: re-gate the image at ${WORKSPACE_MB:-2048} (gate-image.py --workspace-mb ${WORKSPACE_MB:-2048}, or the contract's workspace_mb), or build at ${GATED_WS}"
+  fi
   if [[ "$(jq -r '.skip_git_identity_check // false' "$SPEC")" == true ]]; then
     # A spec that skips the identity check says the image refuses agent commits on purpose; the gate
     # must have seen that (X5), or skipping the check would hide an image that commits.
@@ -245,7 +261,7 @@ if [[ -n "$GATE_RECORD" ]]; then
     "$GATE_RECORD")"
 fi
 
-TAG12="${DIGEST#sha256:}"; TAG12="${TAG12:0:12}"
+TAG12="${DIGEST#sha256:}"; TAG12="${BUILD_TAG:-${TAG12:0:12}}"
 NAME="$ID-$TAG12"
 WORKER="sbx_${ID//-/_}_$TAG12"
 OUT="$SBX_SRV/snapshots/$NAME"
