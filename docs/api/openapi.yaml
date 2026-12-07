@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.48.0
+  version: 1.51.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -138,6 +138,7 @@ components:
             - build_in_use
             - worker_tokens_off
             - templates_not_enabled
+            - no_build_host
             - unknown_build
             - quota_changed
             - policy_changed
@@ -884,6 +885,18 @@ components:
             `inactive`)
         readinessReason:
           $ref: '#/components/schemas/ReadinessReason'
+        waitingReason:
+          type: string
+          enum: [no_build_host, no_fresh_host, disk_floor, hosts_busy]
+          description: |
+            1.51.0 (#1142), present only on a `queued` build, and only when no host could claim it
+            now: `no_build_host`, no template host is configured (a build queued before the hosts
+            were removed; a create is refused then); `no_fresh_host`, none has reported within the
+            host staleness bound (the control plane's HOST_STALE_S, 360 s today; its agent isn't
+            installed or is stopped, or the control plane has just
+            started); `disk_floor`, every fresh host is below its disk floor; `hosts_busy`, every
+            fresh host above its floor is building as many builds as its build concurrency. Absent,
+            a host can claim it, and it waits for that host's next poll, oldest first
         queued:
           type: boolean
           description: |
@@ -1192,7 +1205,9 @@ components:
           type: object
           description: |
             per-subject overrides of `quota`, keyed by subject (`github:<numeric id>` or
-            `oidc:<provider sub>`); an admin's, `PUT /v1/quota/{subject}`. A `PUT /v1/policy`
+            `oidc:<provider sub>`, or since 1.49.0 a canonical test user `test:<n>`; one kept after
+            test users are turned off names no login and has no effect); an admin's,
+            `PUT /v1/quota/{subject}`. A `PUT /v1/policy`
             stores the whole policy, this map too: one that sends `?expect=` is refused (`409
             policy_changed`) if a quota changed since its read, and one without it replaces the
             overrides with the ones it sends
@@ -3129,6 +3144,15 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: |
+            1.51.0 (#1142): `no_build_host`, the deployment has no template host
+            (SH_TEMPLATE_HOSTS), so no host could ever build it. Judged right after
+            `templates_not_enabled`; nothing is queued, recorded or counted. No Retry-After: only an
+            operator adding a template host clears it
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /v1/templates/{id}:
     get:
       operationId: getTemplate
@@ -3313,6 +3337,15 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '429':
           description: '`quota_exceeded`, with `quota`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: |
+            1.51.0 (#1142): `no_build_host`, the deployment has no template host
+            (SH_TEMPLATE_HOSTS), so no host could ever build it. Judged right after
+            `templates_not_enabled`; nothing is queued, recorded or counted. No Retry-After: only an
+            operator adding a template host clears it
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4165,6 +4198,9 @@ paths:
         record's sha256 from trustedGateRecords, the builds that become self-attested on a
         deployment-visible template make that template private on read; they are named as
         `narrowed` in the answer and in the `policy` record, so the narrowing is never silent.
+        A removal that would make a build of a system-wide (promoted) template self-attested is
+        refused `409 system_wide`, with `templates` naming them, and nothing is written (1.50.0):
+        an admin demotes them first.
         A change that widens it (adds to trustedGateRecords or allowedRegistries; adds to or
         drops a registry's allowedRepositories list; adds a profile; loosens one, by a rule dropped
         from requires, requireOfflineGate turned off, selfAttest or selfAttestEgress turned on, an
@@ -4226,7 +4262,8 @@ paths:
         '409':
           description: >-
             `policy_changed`: `expect` is not the policy's digest now; nothing written. The body's
-            `digest` is the policy's now
+            `digest` is the policy's now. `system_wide` (1.50.0): the trust removal would make a
+            system-wide template self-attested; `templates` names them; nothing written
           content:
             application/json:
               schema:
@@ -4323,7 +4360,8 @@ paths:
       summary: Set the deployment's default quota, or one subject's (an admin); recorded
       description: |
         Template lifecycle spec §5.2. `subject` is `default` (the deployment default) or a subject
-        (`github:<numeric id>` or `oidc:<provider sub>`, an override); a body of `null` removes a
+        (`github:<numeric id>` or `oidc:<provider sub>`, an override; since 1.49.0 also a test user,
+        `test:1` to `test:<SH_TEST_USERS>`, on a deployment with test users); a body of `null` removes a
         subject's override, returning it to the default (the default itself is never removed). A
         quota holds `templates`, `buildsQueued` and `active`, and optionally `owned` and
         `memoryMib` (1.45.0): another key is refused, so nothing else is kept in the policy. Since

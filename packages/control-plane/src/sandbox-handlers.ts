@@ -17,7 +17,7 @@ import {
   type AppendInput,
   type ProvenanceStore,
 } from './provenance.js';
-import { MEMBER_SUBJECT_FORMS, MEMBER_SUBJECT_RE } from './identity.js';
+import { MEMBER_SUBJECT_FORMS, MEMBER_SUBJECT_RE, namesEnrolledTestUser } from './identity.js';
 import {
   isEnrolledForSandbox,
   MIN_IDLE_TIMEOUT_S,
@@ -49,7 +49,9 @@ import {
 } from './activation.js';
 import { activationLock } from './activation-lock.js';
 import {
+  buildWaitReason,
   busyWorkers,
+  type BuildWaitReason,
   freshHosts,
   heldFresh,
   HOST_STALE_S,
@@ -806,6 +808,8 @@ interface ReadinessFacts {
   nowS: number;
   /** The current policy's trusted gate records (self-attestation: attestation and visibility in effect). */
   trusted: ReadonlySet<string>;
+  /** Why a queued build waits, the same for every queued build (#1142, buildWaitReason). */
+  buildWait: BuildWaitReason | undefined;
 }
 
 /** The host views, or null on a deployment without host agents (no `heldBy` to report). */
@@ -844,6 +848,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
     }
   }
   const queue = placement && attached ? startQueue(all, hosts, placement, attached, nowS) : null;
+  const buildWait = buildWaitReason(deps, all);
   if ((deps.config.routeProfile ?? 'harness') === 'harness' || !deps.sandboxes) {
     return {
       attached,
@@ -857,6 +862,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
       shared,
       nowS,
       trusted,
+      buildWait,
     };
   }
   const inUse = new Map<string, number>();
@@ -879,6 +885,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
     shared,
     nowS,
     trusted,
+    buildWait,
   };
 }
 
@@ -924,6 +931,9 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
     // Why an `unavailable` build is: not placed, or placed with a worker its host can't start
     // (self-serve templates §4.3). Present only then.
     ...(readinessReason ? { readinessReason } : {}),
+    // Why a `queued` build is still queued (#1142): no host could claim it now. Present only on a
+    // queued build, and only when something blocks it; absent, it waits for a host's next poll.
+    ...(b.status === 'queued' && f.buildWait ? { waitingReason: f.buildWait } : {}),
     ...(line
       ? { queued: line.queued, queuePosition: line.position }
       : waiting
@@ -1304,6 +1314,15 @@ async function admitBuild(
   let stored = existing ? current : TEMPLATE_ID_RE.test(id) ? await cat.get(id) : null;
   let gateOwner = judgedOwner(current);
   await gate(gateOwner, stored);
+  // No host could ever claim the build (#1142): refused here, after the create gate and before
+  // anything is checked, queued or counted, so the answer says who can fix it. The configured hosts
+  // decide (SH_TEMPLATE_HOSTS), not the reported ones: a host that hasn't reported yet, after a
+  // restart say, may still claim it, and its queued build says so (waitingReason).
+  if (!deps.config.templateHosts?.length)
+    throw new CpError(
+      'no_build_host',
+      'this deployment has no host that builds templates, so a new template could never be built; ask your operator to add a template host',
+    );
   // Self-attestation: the subject a self-attested record counts for is the template's owner (the
   // gate record's `scope` and X1.self.scope's key alike). An admin adding a build to another
   // subject's template attests for that owner; an imported template (owner null) has none, so a
@@ -3512,6 +3531,33 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       // silent. The policy itself is what the admin sent, every field kept as sent.
       const was = new Set(before.trustedGateRecords);
       const after = new Set((ctx.body as Policy).trustedGateRecords);
+      // A system-wide template stays deployment-visible and deployment-attested, as its promotion
+      // required (#1168): a trust removal that would make one of its builds self-attested would
+      // leave it private in effect while charged to nobody. Refused, nothing written: demote it
+      // first.
+      if ([...was].some((g) => !after.has(g)) && deps.templates) {
+        const pinned = (await deps.templates.list())
+          .filter(
+            (d) =>
+              d.systemWide === true &&
+              d.builds.some(
+                (x) =>
+                  REUSABLE.has(x.status) &&
+                  attestationOf(x, was) !== 'self' &&
+                  attestationOf(x, after) === 'self',
+              ),
+          )
+          .map((d) => d.id)
+          .sort();
+        if (pinned.length)
+          throw new CpError(
+            'system_wide',
+            `removing that trust would make system-wide template${pinned.length > 1 ? 's' : ''} ` +
+              `${pinned.join(', ')} self-attested: demote ${pinned.length > 1 ? 'them' : 'it'} first`,
+            undefined,
+            { templates: pinned },
+          );
+      }
       const narrowed: { template: string; buildId: string }[] = [];
       if ([...was].some((g) => !after.has(g)) && deps.templates)
         for (const d of await deps.templates.list())
@@ -3554,10 +3600,18 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const store = policyStore(deps);
     const subject = ctx.params.subject ?? '';
     const isDefault = subject === 'default';
-    if (!isDefault && !MEMBER_SUBJECT_RE.test(subject))
+    // A test user (SH_TEST_USERS, ADR-0045) is a target too, on a deployment that mints it: so
+    // per-user quotas can be tried there (#1170). Elsewhere `test:<n>` is refused as before.
+    const testUsers = deps.config.testUsers ?? 0;
+    if (
+      !isDefault &&
+      !MEMBER_SUBJECT_RE.test(subject) &&
+      !namesEnrolledTestUser([subject], testUsers)
+    )
       throw new CpError(
         'invalid_request',
-        `the quota's target is 'default' or a subject, ${MEMBER_SUBJECT_FORMS}`,
+        `the quota's target is 'default' or a subject, ${MEMBER_SUBJECT_FORMS}` +
+          (testUsers > 0 ? `, or a test user, test:1 to test:${testUsers}` : ''),
       );
     if (isDefault && ctx.body === null)
       throw new CpError('invalid_request', 'the default quota is set, never removed');

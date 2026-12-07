@@ -32,6 +32,7 @@ import { FileTemplateCatalog, type TemplateDoc } from '../src/template-catalog.j
 import { FilePolicyStore } from '../src/template-policy-store.js';
 import { DEFAULT_POLICY } from '../src/template-policy.js';
 import {
+  BUILD_HOST,
   admin,
   alice,
   bob,
@@ -41,6 +42,9 @@ import {
   seedCredential,
   type TestDeps,
 } from './helpers/deps.js';
+import { activationLock } from '../src/activation-lock.js';
+import { lockOn, queuedOn } from './helpers/locks.js';
+import { until } from './helpers/until.js';
 
 const EX = resolve(__dirname, '../../../deploy/sbx/template-onboarding/examples');
 const SPEC = JSON.parse(readFileSync(join(EX, 'django__django-11133.json'), 'utf8')) as Record<
@@ -72,7 +76,7 @@ async function setup(quotaActive = 8, declared: SandboxTemplate[] = []): Promise
         return attachedNow.map((w) => ({ sandboxId: w, labels: {}, capacityMax: 3 }));
       },
     },
-    config: { routeProfile: 'sandbox' },
+    config: { routeProfile: 'sandbox', templateHosts: BUILD_HOST },
   });
   await d.policy!.set(
     { ...DEFAULT_POLICY, quota: { ...DEFAULT_POLICY.quota, active: quotaActive } },
@@ -210,19 +214,24 @@ function gateActivateRecords(d: TestDeps) {
     }
     return orig(rec);
   }) as typeof prov.append;
+  const lock = lockOn('activation', activationLock(d.templates!));
   return {
     release: () => open(),
     entered: () => entered,
+    held: lock.held,
   };
 }
 /**
- * Starts every op at once, waits until all are held at the gate (or 250 ms: under the lock only
- * one can get there), releases it, and answers each op's outcome: 'ok' or its error code.
+ * Starts every op at once, waits until all are held at the gate, or (under the lock, where only
+ * one can get there) one is at the gate and every other is held behind it on the activation lock
+ * or already done (a refusal can end inside the lock, short of the gate), releases it, and answers
+ * each op's outcome: 'ok' or its error code.
  */
 async function race(g: ReturnType<typeof gateActivateRecords>, ops: (() => Promise<unknown>)[]) {
-  const all = Promise.allSettled(ops.map((f) => f()));
-  for (let i = 0; i < 50 && g.entered() < ops.length; i++)
-    await new Promise((r) => setTimeout(r, 5));
+  let done = 0;
+  const all = Promise.allSettled(ops.map((f) => f().finally(() => done++)));
+  const n = ops.length;
+  await until(() => g.entered() === n || (g.entered() >= 1 && g.entered() + g.held() + done >= n));
   g.release();
   return (await all).map((r) =>
     r.status === 'fulfilled' ? 'ok' : String((r.reason as { code?: string }).code ?? r.reason),
@@ -2038,7 +2047,10 @@ describe('activation on first use (§6.4)', () => {
     const d = await setup();
     attachedNow = [];
     await registered(d, 't1', hash('1'), 'sbx_t1');
+    // A deployment without host agents: no registry and no configured host (the configured one
+    // only let the template be created, #1142).
     d.hosts = undefined;
+    d.config.templateHosts = undefined;
     expect((await createSandbox(d, { template: 't1' })).status).toBe(201);
   });
 });
@@ -3512,8 +3524,11 @@ describe('retire (§5.1)', () => {
       const out = await listAll(nowS);
       if (arm) {
         arm = false;
-        creating = refusal(() => sandbox(d, 't1'));
-        await Promise.race([creating, new Promise((r) => setTimeout(r, 200))]);
+        const queued = queuedOn('t1');
+        let settled = false;
+        creating = refusal(() => sandbox(d, 't1')).finally(() => (settled = true));
+        // Queued behind the retire on t1's use lock, or (without the lock) done.
+        await until(() => settled || queued() > 0);
       }
       return out;
     };
@@ -3900,8 +3915,11 @@ describe('reject after the fact (§5.2)', () => {
       prov.append = async (input) => {
         const rec = await append(input);
         if (input.kind === 'activate' && !ending) {
-          ending = ends(d)[0]!();
-          await Promise.race([ending, new Promise((r) => setTimeout(r, 200))]);
+          const lock = lockOn('activation', activationLock(d.templates!));
+          let settled = false;
+          ending = ends(d)[0]!().finally(() => (settled = true));
+          // Held behind this activation on the activation lock, or (without the lock) done.
+          await until(() => settled || lock.held() > 0);
         }
         return rec;
       };
@@ -4018,10 +4036,8 @@ describe('reject after the fact (§5.2)', () => {
     };
     const first = sandbox(d, 't1');
     await inside;
-    const second = await Promise.race([
-      sandbox(d, 't2').then((r) => r.status),
-      new Promise((r) => setTimeout(() => r('waited'), 1000)),
-    ]);
+    // Not held behind t1's lock: it answers while t1's create still waits.
+    const second = (await sandbox(d, 't2')).status;
     expect(second).toBe(201);
     // A retire of t1 waits for t1's create, then sees its sandbox live.
     const retiring = refusal(() =>
@@ -4341,13 +4357,16 @@ describe('admin quotas (§5.2)', () => {
 
   it('refuses a policy whose quotaBySubject names a non-subject', async () => {
     const d = await setup();
-    const bad = {
-      ...DEFAULT_POLICY,
-      quotaBySubject: { 'test:1': { templates: 1, buildsQueued: 1, active: 1 } },
-    };
-    expect(await refusal(() => HANDLERS.putPolicy!(ctx({ principal: admin, body: bad }), d))).toBe(
-      'invalid_request',
-    );
+    // A bare word and a non-canonical test spelling (a canonical test:<n> is a subject, #1170).
+    for (const key of ['alice', 'test:01']) {
+      const bad = {
+        ...DEFAULT_POLICY,
+        quotaBySubject: { [key]: { templates: 1, buildsQueued: 1, active: 1 } },
+      };
+      expect(
+        await refusal(() => HANDLERS.putPolicy!(ctx({ principal: admin, body: bad }), d)),
+      ).toBe('invalid_request');
+    }
   });
 
   it('refuses a PUT /v1/policy whose ?expect= is not the policy now (409 policy_changed), so a quota written meanwhile survives', async () => {
@@ -5042,8 +5061,14 @@ describe('memory-aware placement through the routes', () => {
       }
       return orig(rec);
     }) as typeof prov.append;
-    const all = Promise.allSettled([activate(d, 't1', alice), activate(d, 't2', bob)]);
-    for (let i = 0; i < 50 && entered < 2; i++) await new Promise((r) => setTimeout(r, 5));
+    const lock = lockOn('activation', activationLock(d.templates!));
+    let done = 0;
+    const all = Promise.allSettled(
+      [activate(d, 't1', alice), activate(d, 't2', bob)].map((p) => p.finally(() => done++)),
+    );
+    // Both at the gate, or one at the gate and the other held behind it on the activation lock, or
+    // already refused inside it.
+    await until(() => entered === 2 || (entered >= 1 && entered + lock.held() + done >= 2));
     open();
     const out = (await all).map((r) =>
       r.status === 'fulfilled' ? 'ok' : String((r.reason as { code?: string }).code),
