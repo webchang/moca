@@ -20,6 +20,43 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.51.0
+
+A template create no host can build is refused, and a queued build says why it waits
+([#1142](https://github.com/rossoctl/moca/issues/1142)):
+
+- `POST /v1/templates` and `POST /v1/templates/{id}/builds` answer `503 no_build_host` on a
+  deployment with no template host (`SH_TEMPLATE_HOSTS`), right after the `templates_not_enabled`
+  gate. Before, the build was queued and stayed `queued` forever. Nothing is queued, recorded or
+  counted against a quota.
+- A `queued` build gains `waitingReason` when no host could claim it now: `no_fresh_host` (none has
+  reported within `HOST_STALE_S`, 360 s today), `disk_floor` (every fresh host is below its disk floor) or
+  `hosts_busy` (every fresh host is building as many builds as it may), and `no_build_host` for a
+  build queued before the hosts were removed. Absent, a host can claim it at its next poll.
+
+## 1.50.0
+
+A trust removal never leaves a system-wide template self-attested
+([#1168](https://github.com/rossoctl/moca/issues/1168)):
+
+- `PUT /v1/policy` that removes a gate record's sha256 from `trustedGateRecords` is refused
+  `409 system_wide`, with `templates` naming them and nothing written, when a build of a
+  system-wide (promoted) template would become self-attested. Before, the template went private in
+  effect but stayed system-wide: charged to nobody and placed first, while only its owner could use
+  it. Demote it first; the removal then narrows it as it narrows any visible template.
+
+## 1.49.0
+
+Test users take per-subject quotas ([#1170](https://github.com/rossoctl/moca/issues/1170)).
+Additive:
+
+- `PUT /v1/quota/{subject}` takes a test user, `test:1` to `test:<SH_TEST_USERS>`, on a deployment
+  with test users (ADR-0045), so one test user can be given its own quota or memory allowance.
+  Elsewhere a `test:` subject is refused `400 invalid_request` as before, and the refusal names the
+  test-user range only where there is one.
+- The policy's `quotaBySubject` takes a canonical `test:<n>` key. One left after test users are
+  turned off names a subject no login mints: it is kept, and it has no effect.
+
 ## 1.48.0
 
 Priority and preemption: system-wide templates are placed first, and idle personal workers give
