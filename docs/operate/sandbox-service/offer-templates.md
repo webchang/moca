@@ -68,8 +68,11 @@ the host agent that built a registered build installs its worker the first time 
 with a worker token from the control plane, and renews that token at half its life. There is no
 operator step per build: the activation reads `activating` while the host installs and starts the
 worker, then `active` once it attaches. A failed install reads `unavailable` with
-`readinessReason: install_failed`, and the host tries again after 5 minutes; a host whose bundle
-still says `SBX_AGENT_INSTALL=0` reads `not_installed`
+`readinessReason: install_failed`, and the host tries again after 5 minutes. A host whose bundle
+still says `SBX_AGENT_INSTALL=0` installs nothing: the builds it holds read `not_installed`, and a
+new build it claims is `rejected` at registration under rule `W.id`, its worker named from the image
+digest; re-install the host with the new bundle (`install-host.sh --host-agent`), and the build's
+owner creates it again
 ([Template auto-install](runbook.md#template-auto-install-the-agent-installs-the-workers) has the
 files, the back-off and how to clear each reason).
 
@@ -78,13 +81,16 @@ and starts and stops installed workers, but installs none: until a worker is ins
 is reported `refused` (`worker not installed`), and the build reads `unavailable` with
 `readinessReason: not_installed`; a worker whose start fails reads `start_failed`. A sandbox create
 or token mint on such a build is refused at once (`409 template_unavailable`), and
-`mocactl sbx templates activate --wait` stops. `install-host.sh` starts the worker it installs;
-once it attaches, the build reads `active`, and the host's next inventory, listing it running,
-clears the refusal. For a
+`mocactl sbx templates activate --wait` stops. For a
 registered build: add its worker id (`sbx_<id with - as _>_<first 12 hex of the image digest>`) to
-`SBX_WORKERS`, re-run `setup.sh` for its relay token, and run `install-host.sh` with that bundle
-and `--snapshot <snapshot>` on the host that built it
-([The template host agent](runbook.md#the-template-host-agent)).
+`SBX_WORKERS`, re-run `setup.sh` for its relay token, and run `install-host.sh` with that bundle,
+`--snapshot <snapshot>` and `--no-wait` on the host that built it
+([The template host agent](runbook.md#the-template-host-agent)). `install-host.sh` starts the
+worker it installs, but the host agent stops a worker no lease wants within about 15 s, so
+without `--no-wait` its attach wait can fail though the install is complete; leave it out only
+while a lease wants the worker. Check the worker with `mocactl sbx templates activate ID --wait`
+instead: once it attaches, the build reads `active`, and the host's next inventory, listing it
+running, clears the refusal.
 
 **A host-built template's worker runs only under an activation lease.** Anyone who can see the template
 takes or renews one with `mocactl sbx templates activate ID`, or by creating a sandbox on it, which
