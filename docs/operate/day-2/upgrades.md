@@ -186,19 +186,27 @@ rule 5).
        nothing that runs, and ends with the agent's check.
      - Don't copy the bundle's `host-agent.env` over the host's: that would drop your lines
        ([the runbook](../sandbox-service/runbook.md#the-template-host-agent)).
+     - On a host shared with other work, add its bounds to `/etc/sbx/host-agent.env` (the
+       installer keeps them): `SBX_AGENT_INSTALL_ONLY`, and `SBX_AGENT_EGRESS=0` if it serves no
+       `egress: true` template (the default, 1, installs them as before)
+       ([the host's own bounds](../sandbox-service/runbook.md#template-auto-install-the-agent-installs-the-workers)).
 
      A host whose agent was installed by hand, before the installer existed, takes the same command:
      it adopts the files in place.
 
   **A host that isn't re-installed keeps `SBX_AGENT_INSTALL=0`** and never installs, while the
   control plane has the feature on: `setup.sh` does not reach the host's `host-agent.env`. Its builds
-  read `unavailable` with `readinessReason: not_installed`. Operator-installed workers keep running
-  and keep their static relay tokens throughout. Store builds registered before the switch keep
-  their image-digest worker ids and their operator installs; the agent cannot get a token for one
-  (`403 forbidden`), so one with no operator install reads `unavailable` with
+  read `unavailable` with `readinessReason: not_installed`, and a new build it claims is `rejected`
+  at registration under rule `W.id` (built without `--build-tag`, its worker is named from the image
+  digest): re-install it as in step 5, and the build's owner creates it again. Operator-installed
+  workers keep running and keep their static relay tokens throughout. Store builds registered
+  before the switch keep their image-digest worker ids and their operator installs; the agent cannot
+  get a token for one (`403 forbidden`), so one with no operator install reads `unavailable` with
   `readinessReason: not_installed` (the agent reports it `not_agent_installable`). An operator
-  installs it, or its owner makes a new build, which is the way to move such a template to
-  host-installed workers.
+  installs it, or its owner retires it and creates it again with the same spec (a retired build is
+  never reused, so this queues a fresh build) or changes the spec or image, which is the way to move
+  such a template to host-installed workers. A create with the same inputs sent without a retire
+  answers the old build while a fresh host holds its snapshot.
 
 - **The memory allowance for personal templates
   ([#1139](https://github.com/rossoctl/moca/issues/1139)).** Template quotas gain `memoryMib`, a

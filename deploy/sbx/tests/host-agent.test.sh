@@ -257,7 +257,7 @@ jq -e '.event == "built" and (.templateRecord | fromjson | .manifest_hash == "sh
   and (.manifest | fromjson | .hash_version == 2)' "$R" >/dev/null || fail 'the built report does not carry T and S as files'
 grep -q -- "--gate-record $TMP" "$MOCK_LOG" || grep -q -- '--gate-record /' "$MOCK_LOG" || fail 'the build was not given its gate record'
 grep -q -- "$TOKEN" "$MOCK_LOG" "$TMP/out" && fail 'the token reached argv or output'
-jq -e '.limits.diskFloorGb == 0 and .limits.agentInstall == false and (.holds | length) == 0' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null || fail 'inventory'
+jq -e '.limits.diskFloorGb == 0 and .limits.agentInstall == false and (.holds | length) == 0 and (has("registrySha256") | not)' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null || fail 'inventory'
 pass 'a claimed build is built and reported built with its template record and manifest; the token stays in a 0600 header file'
 
 # 2. The next poll's inventory names the snapshot it now holds.
@@ -394,7 +394,14 @@ printf '{"auths":{"reg.example.invalid":{"auth":"x"}}}' >"$TMP/auth.json"
 SBX_REGISTRY=reg.example.invalid REGISTRY_AUTH_FILE="$TMP/auth.json" bash "$A" --once >"$TMP/out" 2>&1 || fail 'logged-in poll failed'
 grep -q 'builds/claim' "$MOCK_LOG" || fail 'did not claim with a registry login'
 ! grep -q 'reg.example.invalid' "$TMP/out" || fail 'the registry host reached the output'
+# The inventory carries the registry's hash, so the control plane can recognise an image written
+# with this host (#1141), and never the name itself.
+INV_REG="$TMP/state/POST_v1_hosts_host-1_inventory"
+jq -e --arg h "$(printf 'reg.example.invalid' | sha256sum | cut -d' ' -f1)" '.registrySha256 == $h' "$INV_REG" >/dev/null ||
+  fail 'the inventory does not carry the registry hash'
+! grep -q 'reg.example.invalid' "$INV_REG" || fail 'the registry name reached the inventory'
 pass 'with SBX_REGISTRY, claims wait for a login in REGISTRY_AUTH_FILE, and the host is never printed'
+pass 'the inventory reports the registry by hash, never by name'
 
 # 9. SBX_REGISTRY is redacted exactly, whatever its shape (a bare name with an
 #    uncommon suffix passed the patterns), and a built report whose template record or manifest
@@ -1185,7 +1192,7 @@ mkdir -p "$TMP/host-agent"
 printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
 INV="$TMP/state/POST_v1_hosts_host-1_inventory"
 job ''
-SBX_AGENT_INSTALL=1 run || fail 'the agent-install build poll failed'
+SBX_AGENT_INSTALL=1 SBX_AGENT_INSTALL_ONLY='*' run || fail 'the agent-install build poll failed'
 grep -q -- '^build .* --build-tag 0123456789ab' "$MOCK_LOG" || fail 'SBX_AGENT_INSTALL=1: the build did not get --build-tag 0123456789ab'
 jq -e '.event == "built" and (.templateRecord | fromjson | .snapshot == "django-django-11133-0123456789ab")' "$R" >/dev/null ||
   fail "SBX_AGENT_INSTALL=1: the built report does not carry the record <id>-0123456789ab.json: $(cat "$R")"
@@ -1272,7 +1279,11 @@ ai_setup() { # ai_setup EGRESS: no worker installed, nothing failed, the wanted 
   jq -n --arg h "$HA" --arg w "$WA" '{run: [{template: "tpl-a", buildId: $h, worker: $w}], stop: [], starting: []}' >"$TMP/state/wanted-answer"
 }
 # ai: one --wanted-only run with SBX_AGENT_INSTALL=1; token-requests and worker-reports are this run's.
-ai() { rm -f "$TMP/state/token-requests" "$TMP/state/worker-reports"; : >"$TMP/state/worker-reports"; SBX_AGENT_INSTALL=1 wo; }
+# The host's bounds (60, below) default here to the widest, any template and egress allowed, unless set.
+ai() {
+  rm -f "$TMP/state/token-requests" "$TMP/state/worker-reports"; : >"$TMP/state/worker-reports"
+  SBX_AGENT_INSTALL=1 SBX_AGENT_INSTALL_ONLY="${SBX_AGENT_INSTALL_ONLY-*}" SBX_AGENT_EGRESS="${SBX_AGENT_EGRESS-1}" wo
+}
 reports() { jq -rs --arg h "${1:-$HA}" 'map(select(.buildId == $h) | .event) | join(" ")' "$TMP/state/worker-reports"; }
 mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 TF="$TMP/workers/$WA.token"
@@ -1857,5 +1868,100 @@ grep -q "\"agent\":\"error\",\"why\":\"worker $WA: worker-defaults.env changed, 
   fail 'no line says why it was not reinstalled'
 printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
 pass "a wanted stale worker the agent can't reinstall still starts, and the reason is said"
+
+# 60. The host's own bounds on agent installs: SBX_AGENT_INSTALL_ONLY (unset: any; empty: none),
+#     SBX_AGENT_EGRESS (default 1) and SBX_AGENT_MAX_GUEST_MB. Each refusal is reported
+#     not_agent_installable with the setting named, before any start slot or token is asked for.
+guard_refused() { # guard_refused WHAT PATTERN: refused, nothing asked for, nothing installed
+  jq -e --arg h "$HA" --arg p "$2" '.event == "refused" and .buildId == $h and .code == "not_agent_installable" and (.reason | test($p))' "$W" >/dev/null ||
+    fail "$1: not refused not_agent_installable /$2/: $(cat "$W" 2>/dev/null)"
+  [[ ! -e "$TMP/state/token-requests" ]] || fail "$1: asked for a worker token"
+  ! grep -q '^install-host ' "$MOCK_LOG" || fail "$1: ran install-host.sh"
+  [[ ! -e "$TF" && ! -e "$TMP/srv/install-failed/$WA" ]] || fail "$1: wrote a token or a back-off"
+  grep -q '"errors":0' "$TMP/out" || fail "$1: counted an error"
+}
+# A malformed SBX_AGENT_INSTALL_ONLY, a bad SBX_AGENT_EGRESS or SBX_AGENT_MAX_GUEST_MB: refused at
+# start (rc 2), before any call.
+for bad in "SBX_AGENT_INSTALL=1 SBX_AGENT_INSTALL_ONLY=Bad_Id" "SBX_AGENT_INSTALL=1 SBX_AGENT_INSTALL_ONLY=tpl-a,*" \
+  'SBX_AGENT_EGRESS=2' 'SBX_AGENT_EGRESS=yes' 'SBX_AGENT_MAX_GUEST_MB=64' 'SBX_AGENT_MAX_GUEST_MB=02048' 'SBX_AGENT_MAX_GUEST_MB=2g'; do
+  : >"$MOCK_LOG"
+  # shellcheck disable=SC2086 # word-split on purpose: one or two assignments
+  rc=0; env -u SBX_AGENT_INSTALL_ONLY $bad bash "$A" --wanted-only >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || fail "accepted $bad (rc $rc)"
+  [[ ! -s "$MOCK_LOG" ]] || fail "called the control plane before refusing $bad"
+done
+# A `*` among ids is refused, whatever the cwd holds (it must not glob into names like template ids).
+mkdir -p "$TMP/globdir/etc" "$TMP/globdir/srv"
+for v in 'tpl-a *' '* tpl-a' 'tpl-a, *'; do
+  rc=0; (cd "$TMP/globdir" && env SBX_AGENT_INSTALL=1 SBX_AGENT_INSTALL_ONLY="$v" bash "$A" --wanted-only) >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || fail "accepted SBX_AGENT_INSTALL_ONLY='$v' in a directory with entries (rc $rc)"
+  grep -q "SBX_AGENT_INSTALL_ONLY: '\*' is not a template id" "$TMP/out" || fail "the '$v' refusal does not name '*': $(tail -1 "$TMP/out")"
+done
+# `*` alone: any.
+ai_setup false
+SBX_AGENT_INSTALL_ONLY='*' SBX_AGENT_EGRESS=0 ai || fail "the SBX_AGENT_INSTALL_ONLY='*' run failed"
+[[ "$(grep '^install-host ' "$MOCK_LOG")" == "$INSTALL_ARGV --no-egress" ]] || fail "SBX_AGENT_INSTALL_ONLY='*' did not install tpl-a"
+# Unset: any template, as before.
+ai_setup false
+(unset SBX_AGENT_INSTALL_ONLY; rm -f "$TMP/state/token-requests" "$TMP/state/worker-reports"; : >"$TMP/state/worker-reports"
+  SBX_AGENT_INSTALL=1 SBX_AGENT_EGRESS=0 wo) || fail 'the unset SBX_AGENT_INSTALL_ONLY run failed'
+[[ "$(grep '^install-host ' "$MOCK_LOG")" == "$INSTALL_ARGV --no-egress" ]] || fail 'SBX_AGENT_INSTALL_ONLY unset did not install tpl-a'
+# Not in the list (empty names none): refused; listed (comma or space separated): installed.
+for only in '' 'tpl-b' 'tpl-b tpl-c'; do
+  ai_setup false
+  SBX_AGENT_INSTALL_ONLY="$only" ai || fail "the SBX_AGENT_INSTALL_ONLY='$only' run failed"
+  guard_refused "SBX_AGENT_INSTALL_ONLY='$only'" '^template tpl-a is not in SBX_AGENT_INSTALL_ONLY on this host$'
+done
+for only in 'tpl-a' 'tpl-b,tpl-a' 'tpl-b tpl-a'; do
+  ai_setup false
+  SBX_AGENT_INSTALL_ONLY="$only" ai || fail "the SBX_AGENT_INSTALL_ONLY='$only' run failed"
+  [[ "$(grep '^install-host ' "$MOCK_LOG")" == "$INSTALL_ARGV --no-egress" ]] || fail "SBX_AGENT_INSTALL_ONLY='$only' did not install tpl-a"
+done
+# An egress record: SBX_AGENT_EGRESS=0 refuses it; unset, empty or 1 installs it without --no-egress
+# (the default is 1, as before). A record with no egress field asks for egress (install-host.sh's
+# reading), so it is refused under 0 too.
+ai_setup true
+SBX_AGENT_INSTALL_ONLY=tpl-a SBX_AGENT_EGRESS=0 ai || fail 'the SBX_AGENT_EGRESS=0 run failed'
+guard_refused 'SBX_AGENT_EGRESS=0' '^template tpl-a asks for egress and this host installs none \(SBX_AGENT_EGRESS=0\)$'
+for e in unset ''; do
+  ai_setup true
+  (rm -f "$TMP/state/token-requests" "$TMP/state/worker-reports"; : >"$TMP/state/worker-reports"
+    if [[ "$e" == unset ]]; then unset SBX_AGENT_EGRESS; else export SBX_AGENT_EGRESS=''; fi
+    SBX_AGENT_INSTALL=1 SBX_AGENT_INSTALL_ONLY=tpl-a wo) || fail "the SBX_AGENT_EGRESS $e run failed"
+  [[ "$(grep '^install-host ' "$MOCK_LOG")" == "$INSTALL_ARGV" ]] || fail "SBX_AGENT_EGRESS $e (the default, 1) did not install the egress record"
+done
+ai_setup false
+jq 'del(.egress)' "$TMP/srv/templates/tpl-a-0123456789ab.json" >"$TMP/rec" && mv "$TMP/rec" "$TMP/srv/templates/tpl-a-0123456789ab.json"
+SBX_AGENT_INSTALL_ONLY=tpl-a SBX_AGENT_EGRESS=0 ai || fail 'the no-egress-field run failed'
+guard_refused 'a record with no egress field' 'asks for egress'
+ai_setup true
+SBX_AGENT_INSTALL_ONLY=tpl-a SBX_AGENT_EGRESS=1 ai || fail 'the SBX_AGENT_EGRESS=1 run failed'
+[[ "$(grep '^install-host ' "$MOCK_LOG")" == "$INSTALL_ARGV" ]] || fail 'SBX_AGENT_EGRESS=1 did not install the egress record'
+# SBX_AGENT_MAX_GUEST_MB: a record over it, or with no guest_ram_mb, is refused; at it, installed.
+gr() { jq --argjson g "$1" '.guest_ram_mb = $g' "$TMP/srv/templates/tpl-a-0123456789ab.json" >"$TMP/rec" && mv "$TMP/rec" "$TMP/srv/templates/tpl-a-0123456789ab.json"; }
+ai_setup false; gr 4096
+SBX_AGENT_INSTALL_ONLY=tpl-a SBX_AGENT_MAX_GUEST_MB=2048 ai || fail 'the over-cap run failed'
+guard_refused 'guest_ram_mb 4096 over 2048' '^template tpl-a guest_ram_mb 4096 is over SBX_AGENT_MAX_GUEST_MB 2048 on this host$'
+ai_setup false
+SBX_AGENT_INSTALL_ONLY=tpl-a SBX_AGENT_MAX_GUEST_MB=2048 ai || fail 'the no-guest run failed'
+guard_refused 'no guest_ram_mb' 'guest_ram_mb unknown is over'
+ai_setup false; gr 2048
+SBX_AGENT_INSTALL_ONLY=tpl-a SBX_AGENT_MAX_GUEST_MB=2048 ai || fail 'the at-cap run failed'
+[[ "$(grep '^install-host ' "$MOCK_LOG")" == "$INSTALL_ARGV --no-egress" ]] || fail 'guest_ram_mb 2048 at the cap was not installed'
+# A stale agent worker (worker-defaults.env changed) the bounds now refuse is neither drained, nor
+# reinstalled, nor started by the reinstall path, running or stopped; an error line says why.
+for state in running stopped; do
+  renew_setup
+  printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
+  rm -f "$TMP/state/drain-calls"
+  [[ "$state" == running ]] || rm -f "$TMP/state/active-sbx-worker@$WA.service"
+  SBX_AGENT_INSTALL_ONLY=tpl-b MOCK_NOW=100 ai || fail "the bounded stale ($state) run failed"
+  ! grep -q -e '^install-host ' -e "systemctl start sbx-worker@$WA" "$MOCK_LOG" || fail "reinstalled or started a $state stale worker the bounds refuse"
+  [[ ! -e "$TMP/state/drain-calls" ]] || fail "asked a $state stale worker the bounds refuse to drain"
+  grep -q "worker $WA: worker-defaults.env changed, but template tpl-a is not in SBX_AGENT_INSTALL_ONLY on this host; not reinstalled" "$TMP/out" ||
+    fail "no line says why the $state stale worker was not reinstalled"
+done
+printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
+pass "the host's bounds: SBX_AGENT_INSTALL_ONLY (unset any, empty none), SBX_AGENT_EGRESS (0 refuses, default 1) and SBX_AGENT_MAX_GUEST_MB refuse an install not_agent_installable before any token; bad values refused at start; a stale worker they refuse is not reinstalled"
 
 echo 'all host-agent.sh tests passed'

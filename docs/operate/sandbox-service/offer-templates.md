@@ -68,8 +68,11 @@ the host agent that built a registered build installs its worker the first time 
 with a worker token from the control plane, and renews that token at half its life. There is no
 operator step per build: the activation reads `activating` while the host installs and starts the
 worker, then `active` once it attaches. A failed install reads `unavailable` with
-`readinessReason: install_failed`, and the host tries again after 5 minutes; a host whose bundle
-still says `SBX_AGENT_INSTALL=0` reads `not_installed`
+`readinessReason: install_failed`, and the host tries again after 5 minutes. A host whose bundle
+still says `SBX_AGENT_INSTALL=0` installs nothing: the builds it holds read `not_installed`, and a
+new build it claims is `rejected` at registration under rule `W.id`, its worker named from the image
+digest; re-install the host with the new bundle (`install-host.sh --host-agent`), and the build's
+owner creates it again
 ([Template auto-install](runbook.md#template-auto-install-the-agent-installs-the-workers) has the
 files, the back-off and how to clear each reason).
 
@@ -78,13 +81,16 @@ and starts and stops installed workers, but installs none: until a worker is ins
 is reported `refused` (`worker not installed`), and the build reads `unavailable` with
 `readinessReason: not_installed`; a worker whose start fails reads `start_failed`. A sandbox create
 or token mint on such a build is refused at once (`409 template_unavailable`), and
-`mocactl sbx templates activate --wait` stops. `install-host.sh` starts the worker it installs;
-once it attaches, the build reads `active`, and the host's next inventory, listing it running,
-clears the refusal. For a
+`mocactl sbx templates activate --wait` stops. For a
 registered build: add its worker id (`sbx_<id with - as _>_<first 12 hex of the image digest>`) to
-`SBX_WORKERS`, re-run `setup.sh` for its relay token, and run `install-host.sh` with that bundle
-and `--snapshot <snapshot>` on the host that built it
-([The template host agent](runbook.md#the-template-host-agent)).
+`SBX_WORKERS`, re-run `setup.sh` for its relay token, and run `install-host.sh` with that bundle,
+`--snapshot <snapshot>` and `--no-wait` on the host that built it
+([The template host agent](runbook.md#the-template-host-agent)). `install-host.sh` starts the
+worker it installs, but the host agent stops a worker no lease wants within about 15 s, so
+without `--no-wait` its attach wait can fail though the install is complete; leave it out only
+while a lease wants the worker. Check the worker with `mocactl sbx templates activate ID --wait`
+instead: once it attaches, the build reads `active`, and the host's next inventory, listing it
+running, clears the refusal.
 
 **A host-built template's worker runs only under an activation lease.** Anyone who can see the template
 takes or renews one with `mocactl sbx templates activate ID`, or by creating a sandbox on it, which
@@ -108,7 +114,9 @@ that **widens** the policy is refused `403 forbidden` unless the admin is named 
   `PUT /v1/policy`.
 - **Allowed registries.** The default allows only `<default>`, the KVM host's own registry
   (`SBX_REGISTRY`). Add the registries users may bring images from to `allowedRegistries` (Docker
-  Hub is `docker.io`), and narrow one to named repositories with `allowedRepositories`.
+  Hub is `docker.io`), and narrow one to named repositories with `allowedRepositories`. The host's
+  own registry is `<default>`: an image written with its host is the same create as one without
+  it, admitted when either spelling is allowed and held to the repository lists of both.
 - **Quotas.** The default is 100 `templates`, 10 `buildsQueued`, 8 `active` and 200 `owned` per
   user. Set one user's with `mocactl sbx templates quota TARGET …`
   ([the Template API's quotas](../../sandbox/reference/templates-api.md#quotas)).
@@ -169,7 +177,7 @@ mocactl sbx templates promote ID --demote   # ID: personal
   with nothing written (since 1.50.0). To withdraw a promoted template's trust, demote it first,
   then change the policy.
 
-`mocactl sbx templates ls` shows each template's kind: `built-in` (no owner), `system` or
+`mocactl sbx templates list` shows each template's kind: `built-in` (no owner), `system` or
 `personal`.
 
 **Review who owns what.** `mocactl sbx templates owners` (admins; `GET /v1/template-owners`) prints
@@ -206,7 +214,7 @@ error: <code>}`), and the others go on too.
 
 ## How users see and use it
 
-- `mocactl sbx templates ls` lists the templates a user can see: declared ones, deployment-visible
+- `mocactl sbx templates list` lists the templates a user can see: declared ones, deployment-visible
   ones, and their own private ones, each with its readiness and tags.
 - `mocactl sbx create --template ID` (or `sbx up --template ID`) uses the build the template's
   **`default`** tag names. A template's first registered build takes `default`, and later builds do

@@ -36,7 +36,9 @@ mocactl sbx templates follow my-python                         # exit 0 once reg
   are the spec's own (`--id`, `--image` must equal them). `--profile P` names a policy profile,
   `--gate-record F` sends its gate record byte for byte (the `benchmark` profile needs one; at most
   1 MiB, with one `--spec`),
-  `--visibility private` keeps a new template to yourself.
+  `--visibility private` keeps a new template to yourself and admins; the default, `deployment`,
+  lets every user of this deployment list it and create sandboxes from it (`templates show` says
+  which).
 - `--dry-run` creates nothing: it reads the policy (`mocactl sbx policy`, so it needs your login
   and the control plane, exit 3 or 4 without them) and names the policy rule a create would fail
   (`M7.id`, `M1`, `X10`, …). Whether the policy trusts a gate record, whether the image's registry
@@ -51,6 +53,16 @@ mocactl sbx templates follow my-python                         # exit 0 once reg
 - `follow` polls until the build is `registered` (exit 0), `failed` or `rejected` (exit 1, with
   its reason). `templates show ID` prints it once; `templates cancel ID --build B` withdraws one not
   yet built. `templates build ID --spec F` is a new build of your template.
+- Each build keeps its own spec, so builds of one template can differ in size.
+  `mocactl sbx create --template ID` starts the **default build**, the one the template's `default`
+  tag names, while it is registered (retiring a template's last registered build leaves the tag on
+  it, and create refuses it until a new build registers; the note under `templates show`'s table
+  says so). `templates show ID` marks it `*` in its builds table and gives its guest memory and
+  vCPUs (`memory`, `vcpus`), or `-` when no default build's size is known: there is no default
+  build, its spec records no size (a build the deployment declared), or the builds list leaves it
+  out (then a line under the table names it). `templates show ID --build B` shows one build's row,
+  with no `*`; its TAGS column says `default` when it is the default. `--json` gives every build's
+  `spec`.
 
 **Use it:**
 
@@ -65,8 +77,11 @@ file to rebuild); a refusal other than a full slot fails at once. On a deploymen
 auto-install, a registered build's worker is installed by its host the first time a lease wants it,
 with no operator step: the wait reads `activating` meanwhile, and keeps waiting when the install
 failed, since the host tries again every 5 minutes (tell an admin if it persists). It stops with
-exit 1 when the build's worker is not installed on its host (a deployment without auto-install,
-where an operator installs each build's worker) or failed to start, which only an operator can fix.
+exit 1 when the build's worker failed to start, which only an operator can fix, or is not installed
+on its host: on a deployment without auto-install, where an operator installs each build's worker,
+or for a build registered before the deployment turned auto-install on, whose worker its host never
+installs. For that one, retire the old build (`templates retire ID --build B`), then create it
+again with the same spec, or change the spec or image; or an operator installs its worker.
 `mocactl sbx templates show` says which, in a sentence (`why`).
 `create --template ID@BUILD` pins one build. `create --seed` runs the build's seed as the sandbox's
 first command, then checks that `/workspace` is a clean git tree; a failure keeps the sandbox, for
@@ -153,7 +168,7 @@ stopped to make room for a system-wide one
 ([When memory is short](../concepts/templates.md#when-memory-is-short)). It is stopped only while
 it runs no command and holds no lease-mode VM, and your sandboxes on it keep their workspaces.
 
-- **`mocactl sbx templates ls`** shows the build `unavailable (preempted)`, and
+- **`mocactl sbx templates list`** shows the build `unavailable (preempted)`, and
   `templates activate --wait` says
   `unavailable: stopped to make room for a system-wide template; it starts again when there is room`
   while it waits (`readinessReason: preempted` in the API). Your leases stay. The worker starts again, on any
@@ -182,7 +197,7 @@ builds, later ones included, are then charged to nobody, and you stay its owner
 
 1. Make it deployment-visible: `mocactl sbx templates edit my-python --visibility deployment`. A
    template with a self-attested build stays private until an admin trusts its gate record.
-2. Check it: `mocactl sbx templates ls` shows its `KIND` as `personal`.
+2. Check it: `mocactl sbx templates list` shows its `KIND` as `personal`.
 
 Then ask an admin to run:
 
@@ -193,7 +208,7 @@ mocactl sbx templates promote my-python --demote   # personal again
 
 A promotion of a template that is still private, or that has a self-attested build, is refused
 `409 not_shareable`. Running it again changes nothing and prints `(no change)`. Once it is
-promoted, `templates ls` shows `system`, `mocactl sbx quota` no longer lists its builds, and a new
+promoted, `templates list` shows `system`, `mocactl sbx quota` no longer lists its builds, and a new
 build of it is admitted even at an allowance of 0. You keep every owner action but one: making it
 `private` is refused `409 system_wide` until an admin demotes it.
 

@@ -124,7 +124,7 @@ a repository's sandbox, in the order you use it:
                                                  id_* stay behind unless --include-secrets;
                                                  --max-push: refuse a tree over MiB, default 256;
                                                  --max-file: refuse a file over MiB, default 12)
-  mocactl sbx ls [--all] [--include-deleted] [--json]
+  mocactl sbx list [--all] [--include-deleted] [--json]
                                                  your sandboxes (--all: everyone's; admins only;
                                                  --include-deleted: also those ended by sbx rm)
   mocactl sbx doctor [--sandbox SANDBOX] [--json]
@@ -146,7 +146,7 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                      [--lifetime DURATION] [--json]
                                                  create a sandbox; prints its id; --template: its
                                                  template, at a TAG or one BUILD (default: default,
-                                                 at its default tag); --name: a name sbx ls shows
+                                                 at its default tag); --name: a name sbx list shows
                                                  (a-z, 0-9 and -, not first; at most 63; unique
                                                  among your live sandboxes; default: a made-up
                                                  adjective-surname, such as eager-hopper);
@@ -188,7 +188,7 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  command (lease+processes only; CMD quoted as run's;
                                                  --cwd: D, inside /workspace; --name: N, unique
                                                  among the running ones); prints its id, name and pid
-  mocactl sbx proc ls [SANDBOX] [--json]         the tracked processes: id, name, pid, state
+  mocactl sbx proc list [SANDBOX] [--json]       the tracked processes: id, name, pid, state
                                                  (running, exited(code) or killed(signal)), age and
                                                  memory; an exited one stays until the lease ends
   mocactl sbx proc logs (NAME|ID) [--tail N] [--raw] [SANDBOX]
@@ -215,7 +215,7 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  10 minutes after the end, it is final)
 
 the credentials the host swaps in:
-  mocactl sbx credentials ls|list [--json]      the credentials the host swaps into your sandboxes' HTTPS requests
+  mocactl sbx credentials list [--json]         the credentials the host swaps into your sandboxes' HTTPS requests
   mocactl sbx credentials add NAME (--host DEST ... [--kind K] | --preset ID)
                                                  store one (the secret is read from stdin, never argv);
                                                  --host: where it is swapped in, DEST is
@@ -229,7 +229,7 @@ the credentials the host swaps in:
   mocactl sbx credentials delete NAME            delete one
 
 templates: what a sandbox is created from:
-  mocactl sbx templates ls [--json]              the templates a sandbox can be created from, with
+  mocactl sbx templates list [--json]            the templates a sandbox can be created from, with
                                                  their kind (built-in, system or personal),
                                                  onboarding state, readiness and tags, and where a
                                                  failed or rejected build ended
@@ -273,10 +273,15 @@ templates: what a sandbox is created from:
                                                  checks, nothing built; --timeout: up to S seconds
                                                  waiting for a queue slot, default 3600)
   mocactl sbx templates show ID [--build BUILD] [--json]
-                                                 a template and its builds (status, readiness, tags,
-                                                 why a build failed), or, with --build, one build
-                                                 with its spec (--json); BUILD is a build's handle
-                                                 or build id, as this lists them
+                                                 a template, the guest memory and vCPUs of its
+                                                 default build (the one mocactl sbx create
+                                                 --template ID starts, while it is registered),
+                                                 and a table of its builds (status, age,
+                                                 readiness, tags, why a build failed; * marks the
+                                                 default); or, with --build, that one build's row
+                                                 (its tags say if it is the default), with its
+                                                 spec under --json; BUILD is a build's handle or
+                                                 build id, as the table lists them
   mocactl sbx templates follow ID [--build BUILD] [--timeout S] [--json]
                                                  poll a build (--build; default: the newest) until
                                                  registered, failed, rejected or cancelled, saying
@@ -302,14 +307,14 @@ templates: what a sandbox is created from:
                                                  (--description)
   mocactl sbx templates activate ID [--build BUILD] [--lease S] [--wait [--timeout S]] [--json]
                                                  take or renew your activation lease on a build (tag
-                                                 default, or --build BUILD; --lease: S seconds,
-                                                 60-86400); a host agent starts its worker. --wait:
-                                                 until it is active, saying why it waits (queued at
-                                                 N, no slot, memory); --timeout default 1800 s,
-                                                 raised from the host's start line when queued
-                                                 (at most 4 h); exit 5 on a timeout; exit 1 at
-                                                 once if its worker is not installed or failed to
-                                                 start
+                                                 default, or --build BUILD, its handle or build id;
+                                                 --lease: S seconds, 60-86400); a host agent starts
+                                                 its worker. --wait: until it is active, saying why
+                                                 it waits (queued at N, no slot, memory); --timeout
+                                                 default 1800 s, raised from the host's start line
+                                                 when queued (at most 4 h); exit 5 on a timeout;
+                                                 exit 1 at once if its worker is not installed or
+                                                 failed to start
   mocactl sbx templates deactivate ID [--stop-now] [--all] [--json]
                                                  release your leases on a template; with none left,
                                                  its worker drains and stops (after the host's idle

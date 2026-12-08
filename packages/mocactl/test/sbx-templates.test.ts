@@ -122,7 +122,7 @@ describe('sbx templates: readiness and tags', () => {
         },
       }),
     });
-    expect(await w.run(['templates', 'ls'])).toBe(0);
+    expect(await w.run(['templates', 'list'])).toBe(0);
     expect(w.out()).toBe(
       'ID         KIND      ONBOARDING  READINESS  TAGS            DESCRIPTION\n' +
         'my-python  personal  registered  active     default,stable  Python 3.12\n' +
@@ -195,7 +195,7 @@ describe('sbx templates: readiness and tags', () => {
         },
       }),
     });
-    expect(await w.run(['templates', 'ls'])).toBe(0);
+    expect(await w.run(['templates', 'list'])).toBe(0);
     expect(w.out()).toBe(
       'ID      KIND      ONBOARDING  READINESS  TAGS  DESCRIPTION\n' +
         'mrw-2g  personal  failed      -          -     Remote worker, 2 GiB\n' +
@@ -222,7 +222,7 @@ describe('sbx templates: readiness and tags', () => {
         },
       }),
     });
-    expect(await w.run(['templates', 'ls'])).toBe(0);
+    expect(await w.run(['templates', 'list'])).toBe(0);
     expect(w.out()).toBe(
       'ID                         KIND      ONBOARDING  READINESS  TAGS     DESCRIPTION\n' +
         'my-python                  personal  registered  inactive   -        Python 3.12\n' +
@@ -231,7 +231,7 @@ describe('sbx templates: readiness and tags', () => {
     const empty = world({
       'GET /v1/templates': () => ({ status: 200, body: { templates: [], hosts: [] } }),
     });
-    expect(await empty.run(['templates', 'ls'])).toBe(0);
+    expect(await empty.run(['templates', 'list'])).toBe(0);
     expect(empty.out()).toBe('');
   });
 });
@@ -246,7 +246,11 @@ describe('templates show', () => {
           visibility: 'deployment',
           readiness: 'active',
           builds: [
-            build({ readiness: 'active', capacity: { running: 3, inUse: 1 } }),
+            build({
+              readiness: 'active',
+              capacity: { running: 3, inUse: 1 },
+              spec: { guest_mb: 2048, vcpus: 1, tools: ['bash'] },
+            }),
             build({ buildId: IMPORTED, status: 'failed', readiness: null, tags: [] }),
           ],
         }),
@@ -261,21 +265,148 @@ describe('templates show', () => {
     expect(w.out()).toBe(
       'template    my-python\n' +
         'owner       the deployment\n' +
-        'visibility  deployment\n' +
+        'visibility  deployment (every user of this deployment)\n' +
         'status      registered\n' +
         'readiness   active\n' +
+        "memory      2048 MiB (the default build's)\n" +
+        "vcpus       1 (the default build's)\n" +
         '\n' +
-        `${id('BUILD')}  STATUS      READINESS                      TAGS\n` +
-        `${BUILD_ID}  registered  active (capacity 3, in use 1)  default\n` +
-        `${id(IMPORTED)}  failed      -                              -\n`,
+        `  ${id('BUILD')}  STATUS      CREATED   READINESS                      TAGS\n` +
+        `* ${BUILD_ID}  registered  just now  active (capacity 3, in use 1)  default\n` +
+        `  ${id(IMPORTED)}  failed      just now  -                              -\n` +
+        '\n' +
+        '* the default build: the one mocactl sbx create --template my-python starts\n',
     );
+    // One build alone: no mark, as no other build is there to tell it from.
     expect(await w.run(['templates', 'show', 'my-python', '--build', BUILD_ID])).toBe(0);
     expect(w.out()).toBe(
-      `${id('BUILD')}  STATUS      READINESS  TAGS\n` +
-        `${BUILD_ID}  registered  inactive   default\n`,
+      `${id('BUILD')}  STATUS      CREATED   READINESS  TAGS\n` +
+        `${BUILD_ID}  registered  just now  inactive   default\n`,
     );
     expect(await w.run(['templates', 'show', 'my-python', '--build', BUILD_ID, '--json'])).toBe(0);
     expect(JSON.parse(w.out())).toMatchObject({ spec: { seed: 'true' } });
+  });
+
+  it('with no default build, or one whose spec gives no size: - for memory and vcpus, and no mark', async () => {
+    const OTHER = `sha256:${'d'.repeat(64)}`;
+    const noDefault = world({
+      'GET /v1/templates/my-python': () => ({
+        status: 200,
+        body: template({
+          tags: {},
+          builds: [build({ tags: ['large'], spec: { guest_mb: 2048, vcpus: 1 } })],
+        }),
+      }),
+    });
+    expect(await noDefault.run(['templates', 'show', 'my-python'])).toBe(0);
+    expect(noDefault.out()).toContain('memory      -\nvcpus       -\n\nBUILD');
+    expect(noDefault.out()).not.toContain('*');
+    expect(noDefault.out()).toContain('visibility  private (only its owner and admins)\n');
+    const unsized = world({
+      'GET /v1/templates/my-python': () => ({
+        status: 200,
+        body: template({
+          tags: { default: BUILD_ID },
+          builds: [
+            build({ buildId: OTHER, tags: [], spec: { guest_mb: 4096, vcpus: 2 } }),
+            build({ spec: { tools: ['bash'], guest_mb: 'big', vcpus: 0 } }),
+          ],
+        }),
+      }),
+    });
+    expect(await unsized.run(['templates', 'show', 'my-python'])).toBe(0);
+    expect(unsized.out()).toContain('memory      -\nvcpus       -\n');
+    expect(unsized.out()).toContain(`\n  ${OTHER}  registered`);
+    expect(unsized.out()).toContain(`\n* ${BUILD_ID}  registered`);
+    expect(unsized.out()).not.toContain('not in this list');
+    // A default tag on a build not listed: named, as create --template still starts it.
+    const unlisted = world({
+      'GET /v1/templates/my-python': () => ({
+        status: 200,
+        body: template({
+          tags: { default: OTHER },
+          builds: [build({ tags: [], spec: { guest_mb: 2048, vcpus: 1 } })],
+        }),
+      }),
+    });
+    expect(await unlisted.run(['templates', 'show', 'my-python'])).toBe(0);
+    expect(unlisted.out()).toContain('memory      -\nvcpus       -\n\nBUILD');
+    expect(unlisted.out()).not.toContain('*');
+    expect(unlisted.out()).toMatch(
+      new RegExp(`\\n\\nthe default tag names build ${OTHER}, which is not in this list\\n$`),
+    );
+  });
+
+  it('an older control plane with no builds or tag map, or a default tag not a string: no crash', async () => {
+    const { builds: _b, tags: _t, ...bare } = template();
+    const old = world({ 'GET /v1/templates/my-python': () => ({ status: 200, body: bare }) });
+    expect(await old.run(['templates', 'show', 'my-python', '--json'])).toBe(0);
+    expect(JSON.parse(old.out())).toEqual(bare);
+    expect(await old.run(['templates', 'show', 'my-python'])).toBe(0);
+    expect(old.out()).toContain('memory      -\nvcpus       -\n\nno builds\n');
+    for (const tagged of [null, '', 7]) {
+      const w = world({
+        'GET /v1/templates/my-python': () => ({
+          status: 200,
+          body: template({ tags: { default: tagged }, builds: [build({ tags: [] })] }),
+        }),
+      });
+      expect(await w.run(['templates', 'show', 'my-python']), String(tagged)).toBe(0);
+      expect(w.out()).toContain('memory      -\n');
+      expect(w.out()).not.toContain('*');
+      expect(w.out()).not.toContain('not in this list');
+    }
+  });
+
+  it('marks the build whose tags say default, as TAGS does, not another with its build id', async () => {
+    // A registered build a rebuild of the same snapshot superseded keeps its id, retired; the tag
+    // is the build's that took it over (the control plane's buildById).
+    const w = world({
+      'GET /v1/templates/my-python': () => ({
+        status: 200,
+        body: template({
+          builds: [
+            build({
+              status: 'retired',
+              readiness: null,
+              tags: [],
+              spec: { guest_mb: 1024, vcpus: 1 },
+            }),
+            build({ spec: { guest_mb: 2048, vcpus: 2 } }),
+          ],
+        }),
+      }),
+    });
+    expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
+    expect(w.out()).toContain(
+      "memory      2048 MiB (the default build's)\nvcpus       2 (the default build's)\n",
+    );
+    expect(w.out()).toContain(`\n  ${BUILD_ID}  retired `);
+    expect(w.out()).toContain(`\n* ${BUILD_ID}  registered`);
+    expect(w.out().match(/^\* sha256/gm)).toHaveLength(1);
+    expect(w.out()).not.toContain('not in this list');
+  });
+
+  it('a default build no longer registered is marked, and its note says create refuses it', async () => {
+    const w = world({
+      'GET /v1/templates/my-python': () => ({
+        status: 200,
+        // Retiring the last registered build leaves the default tag on it.
+        body: template({
+          onboarding: 'retired',
+          readiness: null,
+          builds: [
+            build({ status: 'retired', readiness: null, spec: { guest_mb: 2048, vcpus: 1 } }),
+          ],
+        }),
+      }),
+    });
+    expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
+    expect(w.out()).toContain(`\n* ${BUILD_ID}  retired `);
+    expect(w.out()).toMatch(
+      /\n\n\* the default build; it is retired, so mocactl sbx create --template my-python refuses it until a new build registers\n$/,
+    );
+    expect(w.out()).not.toContain('starts');
   });
 
   it('names why an unavailable build waits (readinessReason), on the template and the build', async () => {
@@ -292,7 +423,7 @@ describe('templates show', () => {
     expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
     expect(w.out()).toContain('readiness   unavailable (memory)\n');
     expect(w.out()).not.toContain('why ');
-    expect(w.out()).toContain(`${BUILD_ID}  registered  unavailable (memory)  default\n`);
+    expect(w.out()).toContain(`${BUILD_ID}  registered  just now  unavailable (memory)  default\n`);
   });
 
   it('names not_installed, start_failed and install_failed, saying why in a sentence on the template', async () => {
@@ -318,7 +449,9 @@ describe('templates show', () => {
       expect(await w.run(['templates', 'show', 'my-python']), reason).toBe(0);
       expect(w.out()).toContain(`readiness   unavailable (${reason})\nwhy         ${sentence}\n`);
       // A build's row keeps the code only.
-      expect(w.out()).toContain(`${BUILD_ID}  registered  unavailable (${reason})  default\n`);
+      expect(w.out()).toContain(
+        `${BUILD_ID}  registered  just now  unavailable (${reason})  default\n`,
+      );
       expect(w.out().match(/its worker|installing its worker/g), reason).toHaveLength(1);
     }
   });
@@ -346,9 +479,9 @@ describe('templates show', () => {
     expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
     const graced = `deactivating (graced until ${new Date(1_800_000_600_000).toISOString()})`;
     expect(w.out()).toContain(
-      `${BUILD_ID}  registered  ${'activating (queued at 6)'.padEnd(graced.length)}  default\n`,
+      `${BUILD_ID}  registered  just now  ${'activating (queued at 6)'.padEnd(graced.length)}  default\n`,
     );
-    expect(w.out()).toContain(`${OTHER}  registered  ${graced}  -\n`);
+    expect(w.out()).toContain(`${OTHER}  registered  just now  ${graced}  -\n`);
   });
 
   it('reports 404 template_not_found as itself, not as a control plane without sandbox routes', async () => {
@@ -370,9 +503,9 @@ describe('templates show', () => {
       ['templates', 'show', 'a', 'b'],
       ['templates', 'nope'],
       ['templates', '--build', BUILD_ID],
-      ['ls', '--build', BUILD_ID],
+      ['list', '--build', BUILD_ID],
       ['templates', 'show', 'a', '--build', ' '],
-      ['ls', '--seed'],
+      ['list', '--seed'],
     ]) {
       expect(await w.run(argv), argv.join(' ')).toBe(2);
     }
@@ -1441,7 +1574,7 @@ describe('sbx quota, policy', () => {
         `Policy digest           sha256:${'d'.repeat(64)}\n` +
         `Policy record           sha256:${'e'.repeat(64)}\n`,
     );
-    expect(await w.run(['ls', '--verbose'])).toBe(2);
+    expect(await w.run(['list', '--verbose'])).toBe(2);
     expect(w.err()).toContain('sbx: --verbose only applies to policy');
   });
 
@@ -1706,7 +1839,7 @@ describe('templates create, build, follow, cancel', () => {
       ['templates', 'show', 'my-python', '--timeout', '9'],
       /--timeout only applies to run and templates follow, create, build/,
     );
-    await usage(['ls', '--timeout', '9'], /--timeout only applies to run and templates/);
+    await usage(['list', '--timeout', '9'], /--timeout only applies to run and templates/);
     await usage(['templates', 'follow'], /templates follow takes one template ID/);
     await usage(['quota', 'x'], /too many arguments for quota/);
     expect(w.cp.calls).toEqual([]);
@@ -1883,9 +2016,9 @@ describe('templates create, build, follow, cancel', () => {
     expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
     const id = (b: string) => b.padEnd(`b-1 ${BUILD_ID}`.length);
     expect(w.out()).toContain(
-      `${id('BUILD')}  STATUS      READINESS  TAGS     REASON\n` +
-        `${id(HANDLE)}  rejected    -          -        rule X1.trusted: the gate record is not trusted\n` +
-        `b-1 ${BUILD_ID}  registered  inactive   default  -\n`,
+      `  ${id('BUILD')}  STATUS      CREATED   READINESS  TAGS     REASON\n` +
+        `  ${id(HANDLE)}  rejected    just now  -          -        rule X1.trusted: the gate record is not trusted\n` +
+        `* b-1 ${BUILD_ID}  registered  just now  inactive   default  -\n`,
     );
   });
 
@@ -2062,6 +2195,49 @@ describe('a queued build says why it waits (#1142)', () => {
     expect(w.out()).toContain(
       'status      queued\n' +
         'why         every build host is below its disk floor; it is claimed once one has room (ask your operator if this lasts)\n',
+    );
+  });
+
+  it("show gives each build's age, so a build long queued is seen to be (and - for no number or 0)", async () => {
+    // The fake clock is 1_800_000_000 epoch seconds.
+    const DECLARED = 'imported:fedcba987654';
+    const w = world({
+      'GET /v1/templates/my-python': () => ({
+        status: 200,
+        body: template({
+          onboarding: 'queued',
+          readiness: null,
+          builds: [
+            handled({
+              buildId: HANDLE,
+              status: 'queued',
+              readiness: null,
+              tags: [],
+              createdAt: 1_800_000_000 - 3 * 3600 - 59,
+              waitingReason: 'hosts_busy',
+            }),
+            build({ createdAt: 1_800_000_000 - 2 * 86_400 }),
+            build({
+              buildId: IMPORTED,
+              status: 'failed',
+              readiness: null,
+              tags: [],
+              createdAt: null,
+            }),
+            // A declared build on a control plane without SH_PROVENANCE_DIR: createdAt 0, not 1970.
+            build({ buildId: DECLARED, tags: [], createdAt: 0 }),
+          ],
+        }),
+      }),
+    });
+    expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
+    const id = (b: string) => b.padEnd(BUILD_ID.length);
+    expect(w.out()).toContain(
+      `  ${id('BUILD')}  STATUS      CREATED  READINESS  TAGS\n` +
+        `  ${id(HANDLE)}  queued      3h ago   -          -\n` +
+        `* ${BUILD_ID}  registered  2d ago   inactive   default\n` +
+        `  ${id(IMPORTED)}  failed      -        -          -\n` +
+        `  ${id(DECLARED)}  registered  -        inactive   -\n`,
     );
   });
 
@@ -2315,7 +2491,7 @@ describe('retire --wait default', () => {
   });
 });
 
-describe('sbx templates promote and the kind in templates ls (self-serve §6.1)', () => {
+describe('sbx templates promote and the kind in templates list (self-serve §6.1)', () => {
   const RECORD = `sha256:${'e'.repeat(64)}`;
   const answer = (systemWide: boolean, record: string | null = RECORD) => ({
     status: 200,
@@ -2370,7 +2546,7 @@ describe('sbx templates promote and the kind in templates ls (self-serve §6.1)'
     const w = world({});
     expect(await w.run(['templates', 'show', 'my-python', '--demote'])).toBe(2);
     expect(w.err()).toContain('--demote only applies to templates promote');
-    expect(await w.run(['ls', '--demote'])).toBe(2);
+    expect(await w.run(['list', '--demote'])).toBe(2);
     expect(await w.run(['templates', 'promote'])).toBe(2);
     expect(w.err()).toContain('templates promote takes one template ID');
     expect(await w.run(['templates', 'promote', 'a', 'b'])).toBe(2);
@@ -2394,7 +2570,7 @@ describe('sbx templates promote and the kind in templates ls (self-serve §6.1)'
         },
       }),
     });
-    expect(await w.run(['templates', 'ls'])).toBe(0);
+    expect(await w.run(['templates', 'list'])).toBe(0);
     expect(w.out()).toBe(
       'ID        KIND      ONBOARDING  READINESS  TAGS     DESCRIPTION\n' +
         'node22    built-in  registered  inactive   default  Python 3.12\n' +
@@ -2658,9 +2834,9 @@ describe('sbx templates owners [--enable] (self-serve §8.2; admins)', () => {
 
   it('--enable only applies to templates owners', async () => {
     const w = world({});
-    expect(await w.run(['templates', 'ls', '--enable'])).toBe(2);
+    expect(await w.run(['templates', 'list', '--enable'])).toBe(2);
     expect(w.err()).toContain('--enable only applies to templates owners');
-    expect(await w.run(['ls', '--enable'])).toBe(2);
+    expect(await w.run(['list', '--enable'])).toBe(2);
     expect(await w.run(['templates', 'owners', 'github:9'])).toBe(2);
     expect(w.err()).toContain('templates owners takes no argument');
     expect(w.cp.calls).toEqual([]);

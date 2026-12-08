@@ -62,7 +62,7 @@ func (s *recSink) waitEvent(t *testing.T, decision string) Event {
 	t.Helper()
 	giveUp := testwait.BeforeTimeout(t)
 	for {
-		changed := nextChange()
+		changed := changes.Next()
 		for _, e := range s.events() {
 			if e.Decision == decision {
 				return e
@@ -339,6 +339,52 @@ func TestConnectTunnelsToAnAllowlistedHost(t *testing.T) {
 	if n := len(h.sink.events()); n != 1 {
 		t.Fatalf("%d events, want 1: %+v", n, h.sink.events())
 	}
+}
+
+// Python's http.client (pip, requests, urllib3) opens a proxy tunnel with
+// `CONNECT host:port HTTP/1.0`, with no Host header, then any tunnel headers. A
+// CONNECT carries no body and its tunnel is the same either way, so a 1.0 CONNECT
+// tunnels as a 1.1 one does; every Python HTTPS client in a guest needs it.
+func TestConnectTunnelsAnHTTP10Connect(t *testing.T) {
+	up := newTCPUpstream(t, echo)
+	h := newHarness(t, fmt.Sprintf("up.test:%d", up.port), nil)
+	h.res.set("up.test", "127.0.0.1")
+	path := h.register("vm-1", "run-a")
+	for name, extra := range map[string]string{
+		"bare":                    "",
+		"with the tunnel headers": "Proxy-Authorization: Basic Zm9vOmJhcg==\r\nUser-Agent: pip/21.3.1\r\n",
+	} {
+		c := dial(t, path)
+		fmt.Fprintf(c, "CONNECT up.test:%d HTTP/1.0\r\n%s\r\n", up.port, extra)
+		buf := make([]byte, len(established))
+		if _, err := io.ReadFull(c, buf); err != nil || string(buf) != established {
+			t.Fatalf("%s: CONNECT reply %q, %v", name, buf, err)
+		}
+		c.Write([]byte("ping"))
+		got := make([]byte, 4)
+		if _, err := io.ReadFull(c, got); err != nil || string(got) != "ping" {
+			t.Fatalf("%s: echo %q, %v", name, got, err)
+		}
+		c.Close()
+		if e := h.sink.waitEvent(t, DecisionTunnel); e.Status != 200 || e.Host != "up.test" || e.Method != "CONNECT" {
+			t.Fatalf("%s: event %+v", name, e)
+		}
+	}
+}
+
+// Only HTTP/1.x: a CONNECT claiming another major version is still refused.
+func TestConnectRefusesANonHTTP1Version(t *testing.T) {
+	h := newHarness(t, "up.test:443", nil)
+	resp, body := roundTrip(t, dial(t, h.register("vm-1", "run-a")), "CONNECT up.test:443 HTTP/2.0\r\n\r\n")
+	assertRefusal(t, resp, body, 400, DecisionBadRequest, "up.test")
+}
+
+// The 1.0 allowance is CONNECT's only: a forwarded request stays HTTP/1.1, whose
+// keep-alive and framing the forward path relies on.
+func TestForwardRefusesHTTP10(t *testing.T) {
+	h := newHarness(t, "up.test", nil)
+	resp, body := roundTrip(t, dial(t, h.register("vm-1", "run-a")), "GET http://up.test/x HTTP/1.0\r\nHost: up.test\r\n\r\n")
+	assertRefusal(t, resp, body, 400, DecisionBadRequest, "up.test")
 }
 
 func TestIdentityComesFromTheAcceptingSocket(t *testing.T) {
@@ -825,7 +871,8 @@ func TestUnregisterAbortsInFlightTunnels(t *testing.T) {
 		t.Fatalf("client not closed: %v", err)
 	}
 	h.sink.waitEvent(t, DecisionAborted)
-	waitNoneIn(t, "(*proxyConn).serve") // every event the conn would emit is out
+	testwait.PollUntil(t, "no goroutine in (*proxyConn).serve", // every event the conn would emit is out
+		func() bool { return testwait.GoroutinesIn("(*proxyConn).serve") == 0 })
 	for _, e := range h.sink.events() {
 		if e.Decision == DecisionTunnel {
 			t.Fatalf("aborted tunnel also logged as tunnel: %+v", h.sink.events())

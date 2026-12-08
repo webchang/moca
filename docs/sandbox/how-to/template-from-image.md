@@ -30,7 +30,9 @@ What a template, a build and a tag are is in
   ```
 
   The `Images` section lists them. `without a registry host` is your operator's own registry: an
-  image written with no registry host (`team/image@sha256:…`) is pulled from it. Write a Docker Hub
+  image written with no registry host (`team/image@sha256:…`) is pulled from it, so write an image
+  of theirs that way — `ghcr.io/team/image@sha256:…` goes in the spec as `team/image@sha256:…`
+  (write the host out and the server drops it, or tells you to). Write a Docker Hub
   image with its host, `docker.io/library/python@sha256:…`. Only listed registries are accepted
   (rule `registry`).
   A registry may also admit only some repositories (rule `registry.repository`); ask an admin if
@@ -83,6 +85,11 @@ published images need a small layer on top first. Check:
 - [ ] **Every tool your spec's `tools` lists is there.** The build refuses an image missing one.
 - [ ] **`ca-certificates` is installed** if the template will use egress (`egress: true`), so HTTPS
       works.
+- [ ] **Every tool runs from the guest's fixed `PATH`** ([below](#what-your-image-gets-in-the-guest)):
+      an `ENV PATH` in the image is not applied. Put a tool under `/opt` there with a relative link
+      (`ln -s ../../../opt/foo/bin/foo /usr/local/bin/foo`) or a small wrapper script: an absolute
+      link fails the build's tools check. Name none `agent`: the build replaces
+      `/usr/local/bin/agent`.
 - [ ] **It is built for `linux/amd64`.**
 
 For `python:3.12-slim`, put this `Containerfile` beside a `hosts` file:
@@ -109,6 +116,40 @@ podman build --platform linux/amd64 -t registry.example.com/me/python-moca-min:1
 podman push --digestfile digest.txt registry.example.com/me/python-moca-min:1
 cat digest.txt     # sha256:<64 hex>
 ```
+
+### What your image gets in the guest
+
+The build takes only your image's files. Its container config (`ENV`, `ENTRYPOINT`, `CMD`, `USER`,
+`WORKDIR`) is not applied. Every command runs:
+
+- **In `/workspace`**, a disk of the spec's `workspace_mb` (2048 MiB by default; on a
+  cloud-hypervisor host, a shared directory instead), and the only path kept from one command to
+  the next in the default `per-exec` mode.
+- **As root**, or, in a [lease mode](lease-mode.md), as the unprivileged user `sbx` with
+  `HOME=/tmp/sbx-home` (a tracked process as its own user `sbxp<n>`, with
+  `HOME=/tmp/sbx-proc/<uid>`).
+- **With `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`**. A tool elsewhere
+  runs by its full path only.
+- **With the egress proxy settings** (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`), and `GH_TOKEN` and
+  `GITHUB_TOKEN` set to an inert placeholder, so clients try to authenticate; the host may swap in
+  your real credential over egress. No locale (`LANG`) is set.
+- **With `HOME=/`** on the read-only root, unless the spec's `guest_home` names a writable one
+  under `/tmp`. Give one, or set the tool's own variables, if it writes `~/.cache`, `~/.config`
+  or `~/.npm`.
+
+Besides `/workspace`, only `/tmp` and `/var` are writable. `/tmp` is a `tmpfs`; `/var` is your
+image's `/var` with a `tmpfs` over it. Both start fresh in every VM, and what is written there
+takes guest memory (`guest_ram_mb`). Install packages into `/workspace`
+([Limits](../concepts/limits.md)).
+
+**If your image has git, it needs a git identity**, or the build fails its identity check. Set
+one in the image's system config (`git config --system user.name …` and `user.email`), which
+every command sees. An identity set with `git config --global` (in `/root/.gitconfig`) applies
+only with `guest_home` and `"guest_home_gitconfig": true`, and only where `HOME` is that
+`guest_home`. The check runs as root, outside a lease, so such an identity passes the build and
+still fails in a lease mode, whose `HOME` starts empty. An image that refuses commits on purpose
+sets `"skip_git_identity_check": true` instead, which needs a gate record showing commits refused
+([rule `X12`](#8-when-a-create-is-refused)).
 
 ## 4. Write the spec
 
@@ -240,7 +281,13 @@ a few retries, tell an admin of the deployment: something on the host needs fixi
 
 On a deployment without template auto-install, `activate --wait` instead stops with _its worker is
 not installed on its host_ (or _failed to start_): there the deployment's administrators install
-each build's worker, so tell one.
+each build's worker, so tell one. It stops the same way for a build registered before the
+deployment turned auto-install on: its host gets no worker token for that build, so it never
+installs its worker. Retire the old build
+(`mocactl sbx templates retire my-python --build <build id>`; refused `409 build_in_use` while a
+sandbox runs on it), then create it again with the same spec, or change the spec or the image: the
+host installs the new build's worker. The retired build serves nothing until the new one registers.
+Or ask an admin to install the old build's worker.
 
 When you are done, release the lease (`mocactl sbx templates deactivate my-python`), and delete
 the sandbox (`mocactl sbx rm <sandbox id>`).
@@ -254,7 +301,7 @@ longer job as steps that save their progress under `/workspace`
 ## 7. Make it available to others
 
 **A new template is visible to everyone on the deployment by default** (`deployment` visibility):
-every user sees it in `mocactl sbx templates ls`, and can activate it and create sandboxes from it.
+every user sees it in `mocactl sbx templates list`, and can activate it and create sandboxes from it.
 To keep it to yourself, create it with `--visibility private`, or change it later:
 
 ```bash
@@ -276,19 +323,22 @@ refused `409 self_attested` until an admin trusts its gate record, and then it m
 A create the policy refuses is `422 policy_refused`, and names the first rule it failed. Nothing
 is created. The common ones:
 
-| Rule                  | What it means                                 | What to change                                                                               |
-| --------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `registry`            | the image's registry is not in the policy     | push to a registry `mocactl sbx policy` lists; never another host name for the same registry |
-| `registry.repository` | that registry admits only listed repositories | ask an admin to list yours                                                                   |
-| `M1`                  | the image is not pinned by digest             | write `repository@sha256:<64 hex>`, with no tag                                              |
-| `M7.id`               | the id is not well formed                     | lower-case letters, digits and dashes, at most 31 characters                                 |
-| `envelope`            | the size is outside the profile's limits      | fit `guest_ram_mb`, `vcpus` and `workspace_mb` to the profile (`mocactl sbx policy`)         |
-| `X12`                 | `skip_git_identity_check` with no gate record | drop the field                                                                               |
+| Rule                  | What it means                                 | What to change                                                                                                                     |
+| --------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `registry`            | the image's registry is not in the policy     | push to a registry `mocactl sbx policy` lists; for your operator's own, write the image with no registry host, as the refusal says |
+| `registry.repository` | that registry admits only listed repositories | ask an admin to list yours                                                                                                         |
+| `M1`                  | the image is not pinned by digest             | write `repository@sha256:<64 hex>`, with no tag                                                                                    |
+| `M7.id`               | the id is not well formed                     | lower-case letters, digits and dashes, at most 31 characters                                                                       |
+| `envelope`            | the size is outside the profile's limits      | fit `guest_ram_mb`, `vcpus` and `workspace_mb` to the profile (`mocactl sbx policy`)                                               |
+| `X12`                 | `skip_git_identity_check` with no gate record | drop the field                                                                                                                     |
 
 Other refusals: `429 quota_exceeded` when a quota is full (`mocactl sbx quota`), and
 `409 template_exists` when the id is someone else's. A build that fails later, on the host, is
 `failed` with a reason: `probe_failed` when the probe printed something else (match its output
-exactly, and check the moca-ready list above). Every rule id and error code is in the
+exactly, and check the moca-ready list above). A build `rejected` at registration with rule `W.id`
+was built by a host that isn't set up to install workers itself, on a deployment with
+auto-install: tell an admin, and once the host is fixed, create it again (a rejected build is never
+reused, so the same create queues a new one). Every rule id and error code is in the
 [Template API](../reference/templates-api.md#policy-rule-ids).
 
 ## Next
