@@ -290,7 +290,7 @@ Edit the list and re-run `setup.sh`. The control plane rolls with the new list:
   its next refresh. A sandbox token already issued keeps working until it expires: **within one
   token lifetime plus 30 s** (`SBX_TOKEN_TTL_MINUTES`, 15 minutes by default), and a command still
   running then is cancelled. The user's sandboxes are not deleted; delete them as an admin
-  (`mocactl sbx ls --all`, `mocactl sbx rm --force <sandbox id>`) if their work must go. The
+  (`mocactl sbx list --all`, `mocactl sbx rm --force <sandbox id>`) if their work must go. The
   `--force` is needed: `rm` first checks a sandbox for work not yet pulled, which takes a sandbox
   token, and an admin is never minted one for another user's sandbox.
 
@@ -381,7 +381,7 @@ sandboxes at another snapshot, or their commands change environment mid-work. In
 4. Re-run `setup.sh`, install the new worker (steps 4-5 above), and check it (step 6). New sandboxes
    of the template go to the new worker; existing ones stay on the old.
 5. Retire the old worker once it serves no live sandbox: `GET /v1/janitor/sandboxes` (the janitor's
-   token) lists each live sandbox with its `wrk`, and `mocactl sbx ls --all` (an admin) shows their
+   token) lists each live sandbox with its `wrk`, and `mocactl sbx list --all` (an admin) shows their
    templates. Then remove it as below.
 
 Both workers hold their snapshot's memory file in RAM (it is the guest's whole RAM image) until the
@@ -884,12 +884,12 @@ logged for that sandbox in that window. Every query below was checked against th
 the code it names; none has been run against a live deployment yet. The `jq` filters run on your
 machine (status.sh needs `jq` too); the host's commands run over ssh as in §8.
 
-**Which sandbox, whose, and when.** Get the sandbox id from the member (`mocactl sbx ls`, or
+**Which sandbox, whose, and when.** Get the sandbox id from the member (`mocactl sbx list`, or
 `.sbx/sandbox.json` in their repository), then, as an admin:
 
 ```bash
 SBX=sbx-…                   # the sandbox id
-mocactl sbx ls --all --include-deleted --json | jq --arg id "$SBX" '.[] | select(.id == $id)
+mocactl sbx list --all --include-deleted --json | jq --arg id "$SBX" '.[] | select(.id == $id)
   | {id, owner, template, state, created: (.createdAt | todate),
      ended: (if .terminatedAt then (.terminatedAt | todate) else null end)}'
 SUB=github:…                # its owner
@@ -1424,7 +1424,7 @@ ships the same lines.
 
 **What users see.** Every sandbox whose template runs on the host fails: `mocactl sbx run` and the
 agents' tools report `sandbox failure: … no live worker for sandbox <worker id>`, and
-`mocactl sbx doctor` fails its `exec` check. Login, `ls` and `create` still work, because the
+`mocactl sbx doctor` fails its `exec` check. Login, `list` and `create` still work, because the
 control plane runs in the cluster; a new sandbox fails the same way until the host is back.
 
 **What to tell them.** The service is best effort, business hours. Their laptops keep the original
@@ -1461,7 +1461,7 @@ worker runs: its `pool-N` cgroups then hold its live sandboxes' VMs.
 2. If the janitor is `skipped` on every run, or its timer is not `active`, nothing is being freed:
    fix that first (§7).
 3. If it runs but frees nothing, the disk is live sandboxes: `status.sh`'s `sandboxes live`, and
-   `mocactl sbx ls --all` as an admin to see whose. Ask users to `mocactl sbx rm` what they no
+   `mocactl sbx list --all` as an admin to see whose. Ask users to `mocactl sbx rm` what they no
    longer need.
 4. Lower `SBX_MAX_TOTAL` (and `SBX_MAX_PER_SUBJECT`) and re-run `setup.sh`, so fewer sandboxes can
    exist; existing ones are not affected.
@@ -1667,7 +1667,7 @@ What each step does:
    `python3 -m http.server 8080 --bind 127.0.0.1` must print `p<id> web pid <n>`. A later `sbx run`
    of `curl -s --max-time 5 http://127.0.0.1:8080/` must get the directory listing: the tracked
    process outlived the command that started it (10 tries, 1 s apart (each try up to 5 s), while
-   the server binds). `sbx proc ls` must show `web` running with that pid, and `sbx mode lease`
+   the server binds). `sbx proc list` must show `web` running with that pid, and `sbx mode lease`
    must print `stopped 1 tracked process: web (pid <n>)` on stdout. The same `curl` must then
    fail. Then it deletes the sandbox.
 
@@ -1759,6 +1759,11 @@ rm -rf ~/host-agent-bundle
 
 - **A re-run** (a new bundle, a moved checkout) keeps your own lines in `host-agent.env`, such as
   `SBX_DISK_FLOOR_GB`, `SBX_REGISTRY` or `GOFLAGS`, and the kernel when you don't give `--kernel`.
+  It rewrites eight keys: the bundle's `SBX_API_URL`, `SBX_HOST_ID`, `SBX_ACTIVE_LIMIT` and
+  `SBX_AGENT_INSTALL`, and `SBX_KERNEL`, `SBX_API_CA_FILE`, `SBX_TEMPLATE_BUILD` and
+  `SBX_INSTALL_HOST`, which it manages itself
+  ([Template auto-install](#template-auto-install-the-agent-installs-the-workers) has the details).
+  So set a host's active limit through `setup.sh`'s `SBX_HOST_ACTIVE_LIMIT`, not by hand.
 - **`--uninstall-host-agent`** removes exactly what the installer wrote. The agent's state under
   `/srv/sbx` and the workers it installed stay.
 - **A checkout another user owns,** for example a non-root clone, needs `GOFLAGS=-buildvcs=false` in
@@ -2262,28 +2267,39 @@ turns it on, because it also turns template creation off for every user without 
   be a declared template's worker in `SBX_WORKERS`, every declared template's worker is owned by
   exactly one host, and a host that is not a template host must list at least one.
 
-**Copy the host bundle to each template host.** Once at host setup, and again after every
-`setup.sh` run that changes it (turning auto-install on or off, a change to `SBX_API_HOST`,
-`SBX_API_CA_FILE`, `SBX_ATTACH_HOST`, `SBX_WORKSPACE_IMAGE_MB`, `SBX_MAX_LIFETIME_DAYS`,
-`SBX_IDLE_CEILING_S`, `SBX_LEASE_CACHE_DROP_S`, `SBX_LEASE_CACHE_DROP_CEILING_S` or the attach
-certificate):
+**Re-run the installer on each template host with the new bundle.** Once at host setup, and again
+after every `setup.sh` run that changes the bundle (turning auto-install on or off, a change to
+`SBX_API_HOST`, `SBX_API_CA_FILE`, `SBX_HOST_ACTIVE_LIMIT`, `SBX_ATTACH_HOST`,
+`SBX_WORKSPACE_IMAGE_MB`, `SBX_MAX_LIFETIME_DAYS`, `SBX_IDLE_CEILING_S`, `SBX_LEASE_CACHE_DROP_S`,
+`SBX_LEASE_CACHE_DROP_CEILING_S` or the attach certificate), copy the bundle to the host and run
+`install-host.sh --host-agent` on the copy, as in
+[The template host agent](#the-template-host-agent) (a first install also needs `--kernel`):
 
 ```bash
-scp -r deploy/sbx/.generated/host-agent/<id> <host>:sbx-host-agent
+scp -r deploy/sbx/.generated/host-agent/<id> <host>:host-agent-bundle
 ssh <host>
-sudo install -d -m 0700 /etc/sbx/host-agent
-sudo install -m 0600 sbx-host-agent/worker-defaults.env /etc/sbx/host-agent/
-sudo install -m 0600 sbx-host-agent/relay-ca.crt /etc/sbx/host-agent/      # if the bundle has it
-sudo systemctl restart sbx-host-agent.timer sbx-host-agent-wanted.timer
-rm -r sbx-host-agent
+sudo /srv/sbx/src/deploy/sbx/install-host.sh --host-agent ~/host-agent-bundle
+rm -rf ~/host-agent-bundle
 ```
 
-**Merge `host-agent.env`, do not overwrite it.** The host's `/etc/sbx/host-agent.env` holds lines
-the operator added (`SBX_KERNEL`, `SBX_API_CA_FILE`, `SBX_ACTIVE_LIMIT`, the memory and start
-settings); copying the bundle's file over it drops them. Set its `SBX_AGENT_INSTALL=` line to the
-bundle's value by hand (add `SBX_AGENT_INSTALL=1` if it has none) and copy `host-agent.token` only
-on a new host. `SBX_AGENT_INSTALL` lives only in that file, which `setup.sh` never reaches: **a host
-that keeps its old copy keeps `SBX_AGENT_INSTALL=0`** and never installs, while the control plane
+**It merges `host-agent.env`; don't copy the bundle's file over it.** The installer rewrites eight
+keys in the host's `/etc/sbx/host-agent.env` and keeps every other line as it was (the memory and
+start settings, `SBX_DISK_FLOOR_GB`, `SBX_REGISTRY`, `GOFLAGS`, comments):
+
+- the bundle's four, `SBX_API_URL`, `SBX_HOST_ID`, `SBX_ACTIVE_LIMIT` and `SBX_AGENT_INSTALL`, take
+  the bundle's values on every run. A host's active limit is set through `setup.sh`'s
+  `SBX_HOST_ACTIVE_LIMIT`, which every host bundle gets: an `SBX_ACTIVE_LIMIT` set by hand is
+  replaced at the next re-run;
+- the four it manages itself: `SBX_KERNEL` (`--kernel`, or the installed kernel when you don't give
+  it), `SBX_API_CA_FILE` (written when the bundle has `api-ca.crt`, dropped when it has none),
+  `SBX_TEMPLATE_BUILD` and `SBX_INSTALL_HOST` (the checkout's scripts, from `--src`).
+
+It also installs `host-agent.token`, and `worker-defaults.env` and `relay-ca.crt` into
+`/etc/sbx/host-agent/` (each removed when the bundle has none). Both agent units are oneshot runs
+that read `host-agent.env` each time, so nothing needs a restart (the installer enables the timers if
+they aren't). `SBX_AGENT_INSTALL` lives only in
+that file, which `setup.sh` never reaches: **a host that isn't re-installed with the new bundle
+keeps `SBX_AGENT_INSTALL=0`** and never installs, while the control plane
 has the feature on. Its builds then read `unavailable` with `readinessReason: not_installed` (its
 inventory says `agentInstall: false`), never an endless `activating`. `SBX_AGENT_INSTALL=1` with no
 readable `/etc/sbx/host-agent/worker-defaults.env` is refused like any bad setting (exit 2, before
