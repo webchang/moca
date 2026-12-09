@@ -354,7 +354,7 @@ mints a login for an enrolled subject with the deployment's own signing key:
 
 ```bash
 deploy/sbx/mint-login.sh --env-file <env file> --subject github:<id> --home <dir> [--ttl-minutes N]
-HOME=<dir> mocactl sbx templates
+HOME=<dir> mocactl sbx templates list
 ```
 
 It reads `moca-mu1` with `kubectl` and writes `<dir>/.config/mocactl/sbx-auth.json` (0600), the
