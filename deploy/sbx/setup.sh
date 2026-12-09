@@ -234,9 +234,10 @@
 #                           certificate (the router's default, say) is not publicly trusted
 #   SBX_CP_MEMORY_MI        optional; the control plane's memory limit in MiB, 512-16384 (unset: the base's
 #                           512Mi, request 256Mi). Set, its request becomes half the limit, and Node's heap
-#                           ceiling (NODE_OPTIONS --max-old-space-size) SBX_CP_HEAP_MI. Without a ceiling
-#                           V8 keeps its own default, and a burst of concurrent creates ran it out of heap
-#                           at about half the 512Mi limit. The pod template changes, so the apply rolls
+#                           ceiling (NODE_OPTIONS --max-old-space-size) SBX_CP_HEAP_MI. Unset, the image's
+#                           scripts/node-heap-entrypoint.sh sets the ceiling to three quarters of the limit
+#                           (CONTAINER_MEMORY_LIMIT_MI, from the base's Downward API env); a ceiling pinned
+#                           in NODE_OPTIONS wins over it. The pod template changes, so the apply rolls
 #                           the control plane (a quiet window: it is one replica, Recreate)
 #   SBX_CP_HEAP_MI          optional, with SBX_CP_MEMORY_MI only; default three quarters of it, at least 256
 #                           and under the limit (the rest is Node's own memory outside the heap)
