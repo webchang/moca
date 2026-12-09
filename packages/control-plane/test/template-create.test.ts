@@ -13,6 +13,7 @@ import {
   DEFAULT_POLICY,
   normalizeOwnRegistry,
   policyProblems,
+  policyWriteProblems,
   PROFILE_RULES,
   registryHash,
   registryOf,
@@ -721,6 +722,174 @@ describe('policy and quota routes', () => {
     await expect(store.current()).rejects.toThrow(/policy.json is invalid: .*requires/);
     await store.set(DEFAULT_POLICY, admin.sub);
     expect((await store.current()).policy).toEqual(DEFAULT_POLICY);
+  });
+
+  // #1081: a profile that requires X15 but pins no exact size. PUT refuses it; a policy stored
+  // with one before still loads, and a create on it fails X15 instead of skipping it.
+  const noExact: Policy = {
+    ...benchmarkPolicy,
+    profiles: {
+      ...benchmarkPolicy.profiles,
+      sized: {
+        requires: ['X1', 'X15'],
+        requireOfflineGate: false,
+        envelope: { maxGuestMb: 8192, maxVcpus: 4, maxWorkspaceMb: 16_384 },
+      },
+    },
+  };
+  // #1206: a profile whose envelope.exact is above its maximums admits no spec under X15. PUT
+  // refuses it; a policy stored with one before still loads, takes quota writes, and refuses
+  // creates on that profile.
+  const bench = benchmarkPolicy.profiles.benchmark!;
+  const withSized = (exact: { guestMb: number; vcpus: number }): Policy => ({
+    ...benchmarkPolicy,
+    profiles: {
+      ...benchmarkPolicy.profiles,
+      sized: { ...bench, envelope: { ...bench.envelope, exact } },
+    },
+  });
+  const over = withSized({
+    guestMb: bench.envelope.maxGuestMb * 2,
+    vcpus: bench.envelope.maxVcpus,
+  });
+  /** Deps whose policy.json already holds `policy`, written without PUT's checks. */
+  const legacy = (policy: Policy): TestDeps => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp-legacy-'));
+    writeFileSync(join(dir, 'policy.json'), JSON.stringify({ policy, record: 'sha256:x' }));
+    const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
+    return makeDeps({
+      newId: () => `${(++seq).toString(16).padStart(26, '0')}000000`,
+      templates: new FileTemplateCatalog({ dir, declared: [], provenance }),
+      provenance,
+      policy: new FilePolicyStore({ dir, provenance }),
+      config: { routeProfile: 'sandbox', templateHosts: BUILD_HOST },
+    });
+  };
+
+  it('PUT /v1/policy refuses a profile that requires X15 and sets no envelope.exact (#1081)', async () => {
+    const d = stored();
+    const before = (await d.policy!.current()).record;
+    await expect(
+      HANDLERS.putPolicy!(ctx({ principal: admin, body: noExact }), d),
+    ).rejects.toMatchObject({
+      code: 'invalid_request',
+      message: 'sized.requires X15 needs envelope.exact, the size X15 checks (X15)',
+    });
+    expect((await d.policy!.current()).record).toBe(before);
+    expect(policyWriteProblems(DEFAULT_POLICY)).toEqual([]);
+    // policyProblems, which every read and quota write checks, still accepts it.
+    expect(policyProblems(noExact)).toEqual([]);
+    // With the exact size set, or X15 dropped, the same PUT is accepted.
+    const sized = noExact.profiles.sized!;
+    for (const fixed of [
+      { ...sized, envelope: { ...sized.envelope, exact: { guestMb: 2048, vcpus: 2 } } },
+      { ...sized, requires: ['X1'] },
+    ])
+      expect(
+        policyWriteProblems({ ...noExact, profiles: { ...noExact.profiles, sized: fixed } }),
+      ).toEqual([]);
+  });
+
+  it('fails X15 at create on a stored profile that requires X15 and sets no envelope.exact (#1081)', async () => {
+    const d = legacy(noExact);
+    const b = body({ profile: 'sized' });
+    expect(await refusal(d, b)).toEqual({ code: 'policy_refused', rule: 'X15' });
+    await expect(create(d, b)).rejects.toMatchObject({
+      message: expect.stringContaining(
+        'the sized profile requires X15 but sets no envelope.exact (X15)',
+      ),
+    });
+    const r = checkCreate(
+      { id: ID, image: IMAGE, spec, profile: 'sized', gateRecordBytes: Buffer.from(GATE) },
+      noExact,
+    );
+    expect(r.failed).toMatchObject({ rule: 'X15', passed: false });
+  });
+
+  it('still reads a stored policy with such a profile, and writes quotas on it (#1081)', async () => {
+    const d = legacy(noExact);
+    expect((await HANDLERS.getPolicy!(ctx({ principal: alice }), d)).body).toMatchObject({
+      policy: { profiles: { sized: { requires: ['X1', 'X15'] } } },
+    });
+    const q = await HANDLERS.putQuota!(
+      ctx({
+        principal: admin,
+        params: { subject: alice.sub },
+        body: { templates: 5, buildsQueued: 2, active: 1 },
+      }),
+      d,
+    );
+    expect(q.status).toBe(200);
+    expect((await d.policy!.current()).policy.profiles.sized).toEqual(noExact.profiles.sized);
+    // The default profile's creates are unaffected.
+    expect((await create(d)).status).toBe(202);
+  });
+
+  it('PUT /v1/policy refuses an envelope.exact above the maximums, naming the profile and field (#1206)', async () => {
+    const { maxGuestMb, maxVcpus } = bench.envelope;
+    const d = stored();
+    const before = (await d.policy!.current()).record;
+    await expect(
+      HANDLERS.putPolicy!(ctx({ principal: admin, body: over }), d),
+    ).rejects.toMatchObject({
+      code: 'invalid_request',
+      message: `sized.envelope.exact.guestMb (${maxGuestMb * 2}) must not exceed sized.envelope.maxGuestMb (${maxGuestMb})`,
+    });
+    const both = withSized({ guestMb: maxGuestMb + 1, vcpus: maxVcpus + 1 });
+    await expect(
+      HANDLERS.putPolicy!(ctx({ principal: admin, body: both }), d),
+    ).rejects.toMatchObject({
+      code: 'invalid_request',
+      message:
+        `sized.envelope.exact.guestMb (${maxGuestMb + 1}) must not exceed sized.envelope.maxGuestMb (${maxGuestMb}); ` +
+        `sized.envelope.exact.vcpus (${maxVcpus + 1}) must not exceed sized.envelope.maxVcpus (${maxVcpus})`,
+    });
+    expect((await d.policy!.current()).record).toBe(before);
+    // policyProblems, which every read and quota write checks, still accepts both.
+    expect(policyProblems(over)).toEqual([]);
+    expect(policyProblems(both)).toEqual([]);
+  });
+
+  it('PUT /v1/policy accepts an envelope.exact equal to the maximums, or below them (#1206)', async () => {
+    const { maxGuestMb, maxVcpus } = bench.envelope;
+    expect(policyWriteProblems(DEFAULT_POLICY)).toEqual([]);
+    expect(policyWriteProblems(withSized({ guestMb: maxGuestMb / 2, vcpus: 1 }))).toEqual([]);
+    const atMax = withSized({ guestMb: maxGuestMb, vcpus: maxVcpus });
+    const d = stored();
+    const r = await HANDLERS.putPolicy!(ctx({ principal: admin, body: atMax }), d);
+    expect(r.status).toBe(200);
+    expect((await d.policy!.current()).policy.profiles.sized).toEqual(atMax.profiles.sized);
+  });
+
+  it('still reads a stored policy whose envelope.exact exceeds a maximum, writes quotas, and refuses creates on it (#1206)', async () => {
+    const d = legacy(over);
+    expect((await HANDLERS.getPolicy!(ctx({ principal: alice }), d)).body).toMatchObject({
+      policy: { profiles: { sized: { envelope: over.profiles.sized!.envelope } } },
+    });
+    const q = await HANDLERS.putQuota!(
+      ctx({
+        principal: admin,
+        params: { subject: alice.sub },
+        body: { templates: 5, buildsQueued: 2, active: 1 },
+      }),
+      d,
+    );
+    expect(q.status).toBe(200);
+    expect((await d.policy!.current()).policy.profiles.sized).toEqual(over.profiles.sized);
+    // A create on that profile fails closed: a spec inside the maximums fails X15, and one at the
+    // exact size is outside the envelope.
+    expect(await refusal(d, body({ profile: 'sized' }))).toEqual({
+      code: 'policy_refused',
+      rule: 'X15',
+    });
+    expect(
+      await refusal(
+        d,
+        body({ profile: 'sized', spec: { ...spec, guest_ram_mb: bench.envelope.maxGuestMb * 2 } }),
+      ),
+    ).toEqual({ code: 'policy_refused', rule: 'envelope' });
+    // The default profile's creates are unaffected.
+    expect((await create(d)).status).toBe(202);
   });
 
   it("GET /v1/quota shows the limits and the caller's use", async () => {
