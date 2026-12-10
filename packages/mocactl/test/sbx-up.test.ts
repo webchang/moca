@@ -479,7 +479,7 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
       '  M src/app.py                                            +2 -1';
     expect(await h.run(['status'])).toBe(0);
     // The rows alone on stdout; the heading and the hint on stderr.
-    expect(h.io.outs).toEqual([rows]);
+    expect(h.io.outs).toEqual([rows + '\n']);
     expect(h.io.errs).toEqual([
       'the sandbox has changed 5 files (+4 -3) since the last pull:',
       'mocactl sbx pull prints the patch; mocactl sbx pull --apply applies it here, unless it ' +
@@ -488,7 +488,7 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     // Nothing applied here, and the baseline stayed: asked again, the same answer.
     expect(readFileSync(join(h.r, 'src/app.py'), 'utf8')).toBe('print(1)\n');
     expect(await h.run(['status'])).toBe(0);
-    expect(h.io.outs).toEqual([rows]);
+    expect(h.io.outs).toEqual([rows + '\n']);
     expect(await h.run(['pull', '--apply'])).toBe(0);
     expect(h.err()).toBe(`applied the sandbox's changes to 5 files (+4 -3):\n${rows}`);
     expect(existsSync(join(h.r, 'dir with space/renamed.txt'))).toBe(true);
@@ -507,7 +507,7 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     writeFileSync(join(ws, 'zw​.txt'), 'x\n');
     expect(await h.run(['status'])).toBe(0);
     expect(h.io.outs).toEqual([
-      '  A evil M forged.txt  +1\n' + '  A src/?hs.txt        +1\n' + '  A zw?.txt            +1',
+      '  A evil M forged.txt  +1\n' + '  A src/?hs.txt        +1\n' + '  A zw?.txt            +1\n',
     ]);
   });
 
@@ -520,7 +520,7 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     writeFileSync(join(ws, '😀.txt'), 'x\n');
     expect(await h.run(['status'])).toBe(0);
     // 日本.txt takes 8 columns, though its UTF-16 length is 6; 😀.txt, a surrogate pair, takes 6.
-    expect(h.io.outs).toEqual(['  A ab.txt    +1\n' + '  A 日本.txt  +1\n' + '  A 😀.txt    +1']);
+    expect(h.io.outs).toEqual(['  A ab.txt    +1\n' + '  A 日本.txt  +1\n' + '  A 😀.txt    +1\n']);
   });
 
   it('status --sandbox works outside a repository; status takes no --json and no argument', async () => {
@@ -530,7 +530,7 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     const plain = realpathSync(mkdtempSync(join(tmpdir(), 'sbx-norepo-')));
     try {
       expect(await h.run(['status', '--sandbox', NEW], { cwd: plain })).toBe(0);
-      expect(h.io.outs).toEqual(['  M src/app.py  +1 -1']);
+      expect(h.io.outs).toEqual(['  M src/app.py  +1 -1\n']);
       expect(await h.run(['status'], { cwd: plain })).toBe(2);
       expect(h.err()).toContain('status needs --sandbox SANDBOX');
     } finally {
@@ -563,7 +563,7 @@ describe('mocactl sbx push and pull (SBX0 §6.2, §10.3)', () => {
     for (let i = 0; i < n; i++)
       writeFileSync(join(ws, `many/f${String(i).padStart(2, '0')}`), 'x\n');
     expect(await h.run(['status'])).toBe(0);
-    expect(h.io.outs.join('\n').split('\n')).toHaveLength(n);
+    expect(h.io.outs.join('').trimEnd().split('\n')).toHaveLength(n);
     expect(await h.run(['pull', '--apply'])).toBe(0);
     const lines = h.err().split('\n');
     expect(lines[0]).toBe(`applied the sandbox's changes to ${n} files (+${n} -0):`);
@@ -711,30 +711,34 @@ describe('mocactl sbx up and rm: the agent configuration (SBX0 §6.3, plan Revie
     expect(inSandbox(h)).toEqual(['.claude/settings.json', 'CLAUDE.md', 'AGENTS.md']);
   }, 30_000);
 
-  // #577: enabledMcpjsonServers does not suppress Claude Code's prompt, whose default declines
-  // and leaves the agent with no tools. `up`'s output is the only place that is said in time.
-  it('warns that the first claude asks, that the default declines, and where to start it', async () => {
+  // #1266: current Claude Code asks only the folder-trust question, whose highlighted default
+  // exits; the server prompt this warning used to describe no longer appears. `up`'s output is
+  // the only place the remaining question is said in time.
+  it('warns that the first claude asks about folder trust, and where a headless run works', async () => {
     const h = harness();
     expect(await h.run(['up'])).toBe(0);
     const err = h.err();
-    expect(err).toContain('"Use this MCP server"');
-    expect(err).toContain('the highlighted default declines');
+    expect(err).toContain('whether you trust the folder');
+    expect(err).toContain('the highlighted default exits');
     expect(err).toContain(`start claude in ${h.r}`);
     expect(err).toContain('not a subdirectory');
-    // The launcher is the way that asks nothing about the server: named here, where the user is
-    // looking (#577). The folder-trust question is the one it cannot take away, and the warning
-    // does not promise more than the flags do.
+    // The stale MCP-server question is gone: Claude Code 2.1.311 does not ask it once the folder
+    // is trusted and enabledMcpjsonServers lists the server.
+    expect(err).not.toContain('Use this MCP server');
+    // The launcher is named where the user is looking, and the flag-scoped allow is what makes a
+    // headless run work in a folder that was never trusted (#1266).
     expect(err).toContain('mocactl sbx claude');
-    expect(err).toContain('trust the folder');
+    expect(err).toContain('headless');
+    expect(err).toContain('trusted or not');
     // Said with the configuration it refers to: nothing written, nothing to warn about.
     expect(await h.run(['up'])).toBe(0);
-    expect(h.err()).not.toContain('Use this MCP server');
+    expect(h.err()).not.toContain('whether you trust the folder');
   });
 
-  it('says nothing about the prompt with --no-agent-config, which wires up no server', async () => {
+  it('says nothing about the trust question with --no-agent-config, which wires up no server', async () => {
     const h = harness();
     expect(await h.run(['up', '--no-agent-config'])).toBe(0);
-    expect(h.err()).not.toContain('Use this MCP server');
+    expect(h.err()).not.toContain('whether you trust the folder');
   });
 
   it("keeps the developer's files: other servers, allow entries, CLAUDE.md byte for byte", async () => {

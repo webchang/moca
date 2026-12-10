@@ -33,7 +33,7 @@ through the store.
 ## Declared templates
 
 A declared template is an entry in `SBX_TEMPLATES_FILE`, served by one worker listed in
-`SBX_WORKERS`, both in the env file `setup.sh` reads ([the install reference](install.md)). It has
+`SBX_WORKERS`, both in the env file `setup.sh` reads ([the settings reference](settings.md)). It has
 no owner, it is visible to everyone, and it needs no activation: its worker is the deployment's to
 run, always on. The short version, from a container image:
 
@@ -63,7 +63,7 @@ any other, by you or by a user, and [the user page](../../sandbox/how-to/templat
 is the procedure. A host agent builds and probes it, and the control plane registers it by policy.
 
 **With template auto-install, the host installs each build's worker.** On a deployment with
-`SBX_TEMPLATE_AUTO_INSTALL=1` ([the install reference](install.md#self-serve-templates-the-template-store-and-auto-install)),
+`SBX_TEMPLATE_AUTO_INSTALL=1` ([the settings reference](settings.md#self-serve-templates-the-template-store-and-auto-install)),
 the host agent that built a registered build installs its worker the first time a lease wants it,
 with a worker token from the control plane, and renews that token at half its life. There is no
 operator step per build: the activation reads `activating` while the host installs and starts the
@@ -115,13 +115,17 @@ that **widens** the policy is refused `403 forbidden` unless the admin is named 
   `benchmark`, and the self-attested `general-self` and `benchmark-self`. The policy is stored at
   its first read, so a newer image's default profiles reach a running deployment only through a
   `PUT /v1/policy`.
-- **Allowed registries.** The default allows only `<default>`, the KVM host's own registry
-  (`SBX_REGISTRY`). Add the registries users may bring images from to `allowedRegistries` (Docker
-  Hub is `docker.io`), and narrow one to named repositories with `allowedRepositories`. The host's
-  own registry is `<default>`: an image written with its host is the same create as one without
-  it, admitted when either spelling is allowed and held to the repository lists of both. A build
-  host with `SBX_AGENT_REPORT_REGISTRY=0` doesn't report its registry's hash, so an image written
-  with that host is refused (write it without the host;
+- **Allowed registries.** The default admits `<default>`, the KVM host's own registry
+  (`SBX_REGISTRY`), and the popular public registries: `docker.io` (Docker Hub), `ghcr.io`,
+  `quay.io`, `mcr.microsoft.com`, `gcr.io`, `registry.k8s.io`, `public.ecr.aws`,
+  `registry.access.redhat.com`, `icr.io` and `cgr.dev`. With `SBX_REGISTRY` unset, `<default>` is
+  the host's short-name default — Docker Hub with podman's defaults — so a host-less image is a
+  Docker Hub image. A stored policy keeps what an admin wrote: add a host it omits with one
+  `PUT /v1/policy`. Narrow a registry to named repositories with `allowedRepositories`, or remove
+  it from `allowedRegistries`. The host's own registry is `<default>`: an image written with its
+  host is the same create as one without it, admitted when either spelling is allowed and held to
+  the repository lists of both. A build host with `SBX_AGENT_REPORT_REGISTRY=0` doesn't report its
+  registry's hash, so an image written with that host is refused (write it without the host;
   [the registry hash](runbook.md#the-template-host-agent)).
 - **Quotas.** The default is 100 `templates`, 10 `buildsQueued`, 8 `active` and 200 `owned` per
   user. Set one user's with `mocactl sbx templates quota TARGET …`
@@ -229,3 +233,7 @@ error: <code>}`), and the others go on too.
   is `default`.
 - On a host-built template that is not active, the first create takes a lease and waits for the worker
   ([Templates, builds and activation](../../sandbox/concepts/templates.md)).
+
+Checked on 2026-12-09 against a deployment at v0.12.0 with mocactl from main: `templates promote`,
+its `(no change)` rerun, `promote --demote`, `templates owners`, and `templates quota … --clear`.
+The declared-template steps are _(unverified)_ on that date.
