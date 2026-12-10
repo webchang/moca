@@ -45,8 +45,19 @@ What a template, a build and a tag are is in
   ```
 
   A new template needs a free `templates` slot and a free `buildsQueued` slot. Activating it later
-  takes an `active` slot. The defaults are in the
+  is charged to your memory allowance (next), or, on a deployment where none applies, takes an
+  `active` slot. The defaults are in the
   [Template API's quota table](../reference/templates-api.md#quotas).
+
+- **A memory allowance**, which an admin gives you. `mocactl sbx quota` shows it as
+  `memory U of L MiB (source)`. Each active build of your templates is charged its `guest_ram_mb`
+  plus 128 MiB, so activating the example on this page needs 4224 MiB free in your allowance (for
+  your first, an allowance of at least 4224 MiB). With less free, the build registers, but its
+  activation is refused `429 quota_exceeded` (`quota: memory`); a build already charged is never
+  refused. At an allowance of 0 (`U of 0 MiB`) the create itself is refused
+  `403 templates_not_enabled`: ask an admin for one
+  ([Your memory allowance](templates.md#your-memory-allowance)). With no `memory` line, no
+  allowance applies on your deployment (or its control plane predates allowances).
 
 - **An operator, once per build, unless your deployment has template auto-install.** With
   auto-install on, the host that built your template installs its worker the first time it is
@@ -293,7 +304,16 @@ host installs the new build's worker. The retired build serves nothing until the
 Or ask an admin to install the old build's worker.
 
 When you are done, release the lease (`mocactl sbx templates deactivate my-python`), and delete
-the sandbox (`mocactl sbx rm <sandbox id>`).
+the sandbox (`mocactl sbx rm <sandbox id>`). To remove the template for good, retire it once no
+sandbox runs on it and no active session is pinned to it (else `409 build_in_use`):
+
+```bash
+mocactl sbx templates retire my-python --wait
+```
+
+Its host stops the worker at its next poll, which frees your memory allowance, and removes the
+worker and its snapshot once 10 minutes have passed since the build's last sandbox ended;
+`--wait` returns then (it waits up to 900 s by default).
 
 **A long job runs in steps.** Each command runs for at most the sandbox token's lifetime minus
 60 s (14 minutes by default, 59 minutes at most), and in the default `per-exec` mode only

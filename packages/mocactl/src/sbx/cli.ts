@@ -75,7 +75,15 @@ import {
 } from './run.js';
 import { PushError, repoRoot } from './push.js';
 import { findSandboxFile, readBinding, readBoundSandbox, SANDBOX_ID_RE } from './state.js';
-import { checkBeforeRm, cmdPull, cmdPush, cmdUp, DEFAULT_TEMPLATE, unbind } from './sync.js';
+import {
+  checkBeforeRm,
+  cmdPull,
+  cmdPush,
+  cmdStatus,
+  cmdUp,
+  DEFAULT_TEMPLATE,
+  unbind,
+} from './sync.js';
 import { type AgentopExec } from './agentop.js';
 import { openCallRecord, type CallRecorder } from './call-record.js';
 import {
@@ -208,9 +216,12 @@ a repository's sandbox, in the order you use it:
                                                  any size, sent in 14 MiB parts and written to PATH
                                                  whole; a refusal before start: retried, 75, as
                                                  run's; --sandbox: the sandbox to write to)
+  mocactl sbx status [--sandbox SANDBOX]         the files the sandbox has changed since the last
+                                                 pull, with their line counts (changes nothing;
+                                                 --sandbox: the sandbox to look at)
   mocactl sbx pull [--apply] [-o FILE]           the sandbox's changes as a patch, on stdout or in
-                                                 FILE (--apply: apply it here, then advance the
-                                                 sandbox's baseline)
+                                                 FILE (--apply: apply it here, list the files it
+                                                 changed, then advance the sandbox's baseline)
   mocactl sbx push [--force] [--include-secrets] [--max-push MiB] [--max-file MiB]
                                                  push the working tree again
                                                  (refused while the sandbox has changes not yet
@@ -261,10 +272,13 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  14d, 90m or seconds; at least 1 h) without use
                                                  (default: the deployment's, 7 d; at most its
                                                  maximum, 30 d by default)
-  mocactl sbx get [SANDBOX] [--json]             a sandbox's mode, epoch, idle timeout and cache
-                                                 drop, and its
-                                                 lease's state (a lease mode the worker has not
-                                                 taken yet is sent again)
+  mocactl sbx get [SANDBOX] [--json]             a sandbox's name, owner, state and times; its
+                                                 mode; its epoch (raised by each accepted mode
+                                                 change, so the worker can tell it has the latest);
+                                                 its idle timeout and cache drop (always shown,
+                                                 used only in a lease mode); and its lease's state
+                                                 (a lease mode the worker has not taken yet is
+                                                 sent again)
   mocactl sbx mode per-exec|lease|lease+processes [SANDBOX] [--idle-timeout S] [--cache-drop S]
                                                  change the sandbox's mode (an upgrade only from a
                                                  terminal; --idle-timeout: the lease's S idle
@@ -522,6 +536,7 @@ const SBX_SUMMARIES: Record<string, string> = {
   mcp: 'the stdio MCP server for your agent',
   run: 'run a command in /workspace',
   put: 'write a file under /workspace',
+  status: 'the files the sandbox has changed since the last pull',
   pull: "the sandbox's changes as a patch, or applied here",
   push: 'send local edits to the sandbox',
   list: 'list your sandboxes',
@@ -529,7 +544,7 @@ const SBX_SUMMARIES: Record<string, string> = {
   rm: 'delete the sandbox and its agent config',
   logout: 'log out',
   create: 'create a sandbox from a template',
-  get: "a sandbox's mode, idle timeout, cache drop and lease",
+  get: "a sandbox's name, state, times, mode and lease",
   mode: "change a sandbox's mode",
   reset: "end a sandbox's lease",
   proc: 'start, list, read the logs of and stop tracked processes',
@@ -841,6 +856,7 @@ const NO_JSON = new Set([
   'codex',
   'up',
   'push',
+  'status',
   'pull',
   'mode',
   'reset',
@@ -897,6 +913,7 @@ const TAKES_SANDBOX_FLAG = new Set([
   'claude',
   'codex',
   'push',
+  'status',
   'pull',
   'doctor',
   'mode',
@@ -1160,6 +1177,7 @@ async function sbxMainWith(
     'codex',
     'up',
     'push',
+    'status',
     'pull',
     'doctor',
     'credentials',
@@ -2080,6 +2098,8 @@ async function sbxMainWith(
         },
         deps.execFactory,
       );
+    case 'status':
+      return cmdStatus(ctx, id!, deps.execFactory);
     case 'pull':
       return cmdPull(
         ctx,

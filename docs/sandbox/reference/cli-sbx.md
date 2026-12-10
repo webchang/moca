@@ -114,9 +114,12 @@ a repository's sandbox, in the order you use it:
                                                  any size, sent in 14 MiB parts and written to PATH
                                                  whole; a refusal before start: retried, 75, as
                                                  run's; --sandbox: the sandbox to write to)
+  mocactl sbx status [--sandbox SANDBOX]         the files the sandbox has changed since the last
+                                                 pull, with their line counts (changes nothing;
+                                                 --sandbox: the sandbox to look at)
   mocactl sbx pull [--apply] [-o FILE]           the sandbox's changes as a patch, on stdout or in
-                                                 FILE (--apply: apply it here, then advance the
-                                                 sandbox's baseline)
+                                                 FILE (--apply: apply it here, list the files it
+                                                 changed, then advance the sandbox's baseline)
   mocactl sbx push [--force] [--include-secrets] [--max-push MiB] [--max-file MiB]
                                                  push the working tree again
                                                  (refused while the sandbox has changes not yet
@@ -167,10 +170,13 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  14d, 90m or seconds; at least 1 h) without use
                                                  (default: the deployment's, 7 d; at most its
                                                  maximum, 30 d by default)
-  mocactl sbx get [SANDBOX] [--json]             a sandbox's mode, epoch, idle timeout and cache
-                                                 drop, and its
-                                                 lease's state (a lease mode the worker has not
-                                                 taken yet is sent again)
+  mocactl sbx get [SANDBOX] [--json]             a sandbox's name, owner, state and times; its
+                                                 mode; its epoch (raised by each accepted mode
+                                                 change, so the worker can tell it has the latest);
+                                                 its idle timeout and cache drop (always shown,
+                                                 used only in a lease mode); and its lease's state
+                                                 (a lease mode the worker has not taken yet is
+                                                 sent again)
   mocactl sbx mode per-exec|lease|lease+processes [SANDBOX] [--idle-timeout S] [--cache-drop S]
                                                  change the sandbox's mode (an upgrade only from a
                                                  terminal; --idle-timeout: the lease's S idle
