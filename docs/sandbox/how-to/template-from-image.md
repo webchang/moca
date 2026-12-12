@@ -34,12 +34,15 @@ What a template, a build and a tag are is in
   that actually lives there may be written with no host (`team/image@sha256:…`), and the server
   stores it host-less. An image from any other registry must keep its host, and the policy must
   list that host: `ghcr.io/team/image@sha256:…` is the same create as `team/image@sha256:…` only
-  when the operator's own registry is `ghcr.io`; on a Docker-Hub-backed deployment it is refused
-  (rule `registry`) until an admin adds `ghcr.io` to `allowedRegistries`. On a deployment whose own
-  registry is not Docker Hub, write a Docker Hub image with its host,
-  `docker.io/library/python@sha256:…` (an admin must list `docker.io` in `allowedRegistries`); on a
-  Docker-Hub-backed deployment, `library/python@sha256:…` is the Docker Hub image and is admitted as
-  `<default>`. Only listed registries are accepted. If a `registry` refusal suggests writing the
+  when the operator's own registry is `ghcr.io`. The default policy lists the common public
+  registries (`docker.io`, `ghcr.io`, `quay.io`, `mcr.microsoft.com`, `gcr.io`, `registry.k8s.io`,
+  `public.ecr.aws`, `registry.access.redhat.com`, `icr.io` and `cgr.dev`). A deployment set up
+  before that default, or whose admin narrowed the list, may list fewer: an image from a registry
+  it does not list is refused (rule `registry`) until an admin adds the registry to
+  `allowedRegistries`. On a deployment whose own registry is not Docker Hub, write a Docker Hub
+  image with its host, `docker.io/library/python@sha256:…`; on a Docker-Hub-backed deployment,
+  `library/python@sha256:…` is the Docker Hub image and is admitted as `<default>`. Only listed
+  registries are accepted. If a `registry` refusal suggests writing the
   image without its host, follow it only when the image is in the operator's own registry: for any
   other registry the host-less form names a different image.
   A registry may also admit only some repositories (rule `registry.repository`); ask an admin if
@@ -323,10 +326,12 @@ Its host stops the worker at its next poll, which frees your memory allowance, a
 worker and its snapshot once 10 minutes have passed since the build's last sandbox ended;
 `--wait` returns then (it waits up to 900 s by default).
 
-**A long job runs in steps.** Each command runs for at most the sandbox token's lifetime minus
-60 s (14 minutes by default, 59 minutes at most), and in the default `per-exec` mode only
-`/workspace` is kept from one command to the next: no process, nor any file elsewhere. Run a
-longer job as steps that save their progress under `/workspace`
+**A long job runs as a tracked process, or in steps.** Each command runs for at most the sandbox
+token's lifetime minus 60 s (14 minutes by default, 59 minutes at most), and in the default
+`per-exec` mode only `/workspace` is kept from one command to the next: no process, nor any file
+elsewhere. A sandbox switched to `lease+processes` runs a job started with `mocactl sbx proc start`
+past its command, for up to 4 hours plus the grace by default; in `per-exec`, run it as steps that
+save their progress under `/workspace`
 ([Run a long job](work-with-a-sandbox.md#run-a-long-job)).
 
 ## 7. Make it available to others

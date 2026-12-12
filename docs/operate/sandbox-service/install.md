@@ -213,8 +213,11 @@ everyone, see [Offer templates to every user](offer-templates.md).
    ```
 
    It reports the attached workers, the live and retained sandboxes, and the last hour's `Exec`
-   latency and error rate. A line that says `unavailable` names the `kubectl` call that failed:
-   most often the `kubectl` login has expired, or points at another cluster.
+   latency and error rate. Its first line names the `kubectl` context and API server in use. A line
+   that says `unavailable` names the `kubectl` call that failed: most often the `kubectl` login has
+   expired, or points at another cluster. Such a line makes the command exit 1, so a script or a
+   glance at the exit code does not read an unreadable check as healthy; it exits 0 only when every
+   check was read.
 
 2. On each KVM host:
 
@@ -233,10 +236,42 @@ everyone, see [Offer templates to every user](offer-templates.md).
    With a host agent, `sudo /usr/local/libexec/sbx-host-agent.sh --check` ends with
    `ready: this host can claim template builds`.
 
-3. As an enrolled user, run steps 1 to 3 of the [sandbox quickstart](../../sandbox/quickstart.md),
-   then `mocactl sbx doctor` in that repository. Every check says `ok`.
+3. As an admin, read the settings the control plane runs with, and check each one you set:
 
-4. Optional: run the live smoke ([the runbook, §13](runbook.md#13-live-smoke)), which checks
+   ```bash
+   mocactl sbx admin settings
+   ```
+
+   One row per setting: `KEY`, `VALUE` (a token, key or CA only as `set` or `unset`), `SOURCE`,
+   and who may change it (`WHO`) and how (`HOW`). `SOURCE` is `env:<KEY>` for a value your env
+   file set, `default` for one it left out, `policy:<field>` for the template policy, and
+   `host-report:<id>` for what a template host's agent last reported (`no-report:<id>` for a host
+   in `SBX_TEMPLATE_HOSTS` that has not reported since the control plane last started; a host agent
+   reports on its next poll). A value you set that shows `default` did not
+   reach the control plane: check the env file and re-run `setup.sh`. With self-serve templates
+   (step 6), check `templates.store`, `templates.hosts`, `templates.autoInstall`, and each host's
+   `host.<id>.reportedAt` and `host.<id>.agentInstall`. The last line names the template policy's
+   digest, or says there is no template store.
+
+   What each read shows:
+
+   | To check                                                                                 | Read                                  |
+   | ---------------------------------------------------------------------------------------- | ------------------------------------- |
+   | The control plane's settings, where each came from, who changes it and how               | `mocactl sbx admin settings` (admins) |
+   | What applies to one user: quotas, memory allowance, sandbox limits, registries, profiles | `mocactl sbx settings` (that user)    |
+   | The template policy: profiles, rules, registries                                         | `mocactl sbx policy`                  |
+   | Each KVM host's active slots, start line and memory headroom                             | `mocactl sbx hosts`                   |
+
+   A setting that only the relay or a worker holds (`SH_SANDBOX_MAX_INFLIGHT`, a worker's memory
+   budget, a worker installed with `--no-egress`) is in neither settings read, because the control
+   plane cannot check it: [the configuration reference](../../reference/configuration.md#sandbox-service-deploysbx-where-each-key-lives)
+   says where each one lives.
+
+4. As an enrolled user, run steps 1 to 3 of the [sandbox quickstart](../../sandbox/quickstart.md),
+   then `mocactl sbx doctor` in that repository. Every check says `ok`. `mocactl sbx settings`
+   shows what applies to that user.
+
+5. Optional: run the live smoke ([the runbook, §13](runbook.md#13-live-smoke)), which checks
    isolation between two users, deletion and the janitor.
 
 ## 8. Let users in
