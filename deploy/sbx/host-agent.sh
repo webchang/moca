@@ -303,7 +303,7 @@
 # Nothing that names where an image lives leaves the host: a failed build's reason and its log are
 # redacted (see redact()), the full log stays in $SBX_SRV/agent-logs (0700), and a template record or
 # manifest that names SBX_REGISTRY is not sent (the build fails `leak_refused`). A failure's reason
-# leads with a code a client can branch on: pull_failed, probe_failed, disk_floor, spec_refused,
+# leads with a code a client can branch on: image_refused (#1224), pull_failed, probe_failed, disk_floor, spec_refused,
 # build_failed or leak_refused; or agent_error, when the agent cannot carry on with a build it
 # claimed (a gate record fetch that failed or does not match its digest, a report not accepted, no
 # template record or manifest after the build). Every claimed build is reported failed, best
@@ -773,6 +773,8 @@ build_one() { # build_one JOB_JSON
     # A fixed code a client can branch on, from template-build.sh's own wording; then the redacted line.
     local code=build_failed
     case "$last" in
+    # First: the light image check's refusal (#1224) may name words the later cases match.
+    *"the image is refused:"*) code=image_refused ;;
     *"could not pull"* | *"pull"*"denied"* | *"unauthorized"*) code=pull_failed ;;
     *"probe exited"* | *"no match for"* | *"verify command exited"* | *"verify-command exited"*) code=probe_failed ;;
     *"GiB free"* | *"free disk"*) code=disk_floor ;;
@@ -780,7 +782,7 @@ build_one() { # build_one JOB_JSON
     esac
     # The step a client reads without the code: where the build failed.
     local step=build
-    case "$code" in pull_failed) step=pull ;; probe_failed) step=probe ;; disk_floor) step=disk ;; spec_refused) step=spec ;; esac
+    case "$code" in image_refused) step=image ;; pull_failed) step=pull ;; probe_failed) step=probe ;; disk_floor) step=disk ;; spec_refused) step=spec ;; esac
     report "$handle" "$(jq -cn --arg m "$code: template-build.sh exit $rc: $last" --arg s "$step" '{event: "failed", step: $s, message: $m}')" >/dev/null ||
       error "report failed for $handle failed"
     say "{\"agent\":\"failed\",\"build\":\"$handle\",\"rc\":$rc,\"step\":\"$step\",\"code\":\"$code\"}"
@@ -1816,9 +1818,11 @@ check_host() {
 # its answer only wakes the loop: the inventory is reported and activation reads the state again
 # under the lock and applies it, as a timer run does. Ends after SBX_AGENT_WANTED_LOOP_S, or at once
 # (the timer then runs the next pass as before) when the control plane sends no version or a held
-# read fails.
+# read fails. Each held read logs one round line (#1315): its start (UTC), its length in seconds and
+# its outcome, `answer` (the state changed), `time-up` (the hold ran out, the same version) or
+# `failed`, with the HTTP status (000: no answer); a 504's error line names the likely cause.
 wanted_loop() {
-  local end v t0 rounds=0 why='' start=$SECONDS
+  local end v t0 rounds=0 why='' start=$SECONDS r0 rat code outcome got
   end=$(($(date +%s) + SBX_AGENT_WANTED_LOOP_S))
   # Each loop's start and end, so an activation that lands between two runs (the timer's gap) can
   # be told from one the loop applied.
@@ -1831,8 +1835,21 @@ wanted_loop() {
       why='no version'; break
     fi
     (($(date +%s) < end)) || { why='loop time up'; break; }
-    if ! api GET "/v1/hosts/$SBX_HOST_ID/wanted?wait=$SBX_AGENT_WANTED_WAIT_S&since=$v" >/dev/null; then
-      error 'held wanted read failed: polling on the timer'
+    rat="$(date -u +%Y-%m-%dT%H:%M:%SZ)" r0=$SECONDS
+    code="$(api_status GET "/v1/hosts/$SBX_HOST_ID/wanted?wait=$SBX_AGENT_WANTED_WAIT_S&since=$v" '' "$WORK/held.json")"
+    if [[ "$code" == 2[0-9][0-9] ]]; then
+      got="$(jq -r '.version // empty' "$WORK/held.json" 2>/dev/null)" || got=''
+      if [[ "$got" == "$v" ]]; then outcome=time-up; else outcome=answer; fi
+    else outcome=failed; fi
+    say "{\"agent\":\"wanted-round\",\"start\":\"$rat\",\"after\":$((SECONDS - r0)),\"outcome\":\"$outcome\",\"status\":$((10#$code)),\"wait\":$SBX_AGENT_WANTED_WAIT_S}"
+    if [[ "$outcome" == failed ]]; then
+      # A 504 is a gateway's: the Route's (or a proxy's) timeout ran out before the control plane
+      # answered, which it does within SBX_AGENT_WANTED_WAIT_S (#1315).
+      if [[ "$code" == 504 ]]; then
+        error "held wanted read failed with 504: the Route's (or a proxy's) timeout is likely below the hold (SBX_AGENT_WANTED_WAIT_S=$SBX_AGENT_WANTED_WAIT_S); raise that timeout above it or lower SBX_AGENT_WANTED_WAIT_S: polling on the timer"
+      else
+        error 'held wanted read failed: polling on the timer'
+      fi
       why='held read failed'; break
     fi
     # At least a second between applies, whatever the answers: a state that keeps reading as

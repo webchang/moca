@@ -1869,8 +1869,9 @@ later run, and `"graced":<n>` when the idle grace keeps any.
 **Nothing that names where an image lives leaves the host.** A failed build's reason and its
 uploaded log are redacted (`SBX_REGISTRY` exactly, then URLs, registry hosts, IP addresses and
 12-digit account ids); the full log stays on the host in `/srv/sbx/agent-logs/` (0700). The reason
-leads with a code a client can branch on: `pull_failed`, `probe_failed`, `disk_floor`,
-`spec_refused`, `build_failed`, or `leak_refused` (step `report`): the template record or manifest,
+leads with a code a client can branch on: `image_refused` (step `image`: the light image check,
+run on every build, refused the image, e.g. its `/etc/hosts` is a symlink; a missing `localhost` line only warns),
+`pull_failed`, `probe_failed`, `disk_floor`, `spec_refused`, `build_failed`, or `leak_refused` (step `report`): the template record or manifest,
 which go byte for byte, names `SBX_REGISTRY`, so the build is reported failed and neither is sent.
 Name the image in the spec without its registry; `SBX_REGISTRY` supplies it at the pull. A build
 the agent claimed but cannot carry on with is reported failed `agent_error`, with the agent's own
@@ -1918,13 +1919,22 @@ to a full interval. With `SBX_AGENT_WANTED_WAIT_S` (1-25; default 0, the timer o
 held read (`GET /v1/hosts/<id>/wanted?wait=<N>&since=<version>`) that the control plane answers as
 soon as the wanted state changes (an activate, a release, a retire, a preemption, a lease or grace
 running out) or after N seconds, then reports its inventory and applies the state again, read under
-the lock as before, so a build poll is never locked out by a held request. It does so for
-`SBX_AGENT_WANTED_LOOP_S` (30-240, default 210), then exits, and the timer starts the next run. A
+the lock as before, so a build poll is never locked out by a held request. The N seconds count from
+the request's arrival, the control plane's reads included: it starts no re-read the time left cannot
+cover, so the answer comes within N seconds however long a read takes under load (#1315). Each held
+read logs one line with its start, length and outcome
+(`{"agent":"wanted-round","start":…,"after":…,"outcome":"answer"|"time-up"|"failed","status":…}`),
+and a `504` one error line naming the Route's (or a proxy's) timeout, likely below the hold, and
+`SBX_AGENT_WANTED_WAIT_S`. The run does so for `SBX_AGENT_WANTED_LOOP_S` (30-240, default 210),
+then exits, and the timer starts the next run. A
 control plane that sends no `version` (before API 1.54.0), or a held read that fails, ends the loop:
 the timer takes over, as without the setting. It applies at most once a second, however the
 answers come, and logs each loop's start and end (`{"agent":"wanted-loop","event":"start"|"end",…}`),
 so an activation that lands between two runs, in the timer's gap, can be told from one the loop
-applied. The host still listens on nothing. `--check` says which mode the host runs.
+applied. The host still listens on nothing. `--check` says which mode the host runs. The
+control-plane Route's timeout (45s, `haproxy.router.openshift.io/timeout`), like any proxy's on the
+way, must exceed the hold plus the reads, and stay below the agent's curl `--max-time 60` (#1315):
+a held read the router cuts first is a `504`, and the loop falls back to the timer.
 
 A host whose last inventory is over 6 minutes old (three
 build polls) is left out of placement and of `GET /v1/templates`' hosts until it reports again, so
