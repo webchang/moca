@@ -161,10 +161,18 @@ A JSON file, schema `moca-sbx-template-spec/1`. Every field is checked before an
 **Which images a self-serve create accepts** is the deployment's policy: `allowedRegistries` (by
 registry host; `<default>` is a reference with no host, which the host pulls from its configured
 registry), and, per registry, `allowedRepositories` naming the repositories it admits (exact path
-segments, or `prefix/*`). Docker Hub's key is `docker.io` (`index.docker.io` normalizes to it), so
-write a Docker Hub image with its host, `docker.io/library/python@sha256:…`. Don't work around a
-refusal by writing another host for the same registry (`registry-1.docker.io/…`): that host is its
-own key, refused unless an admin lists it, and listing it would bypass the repository allowlist.
+segments, or `prefix/*`). Docker Hub's key is `docker.io` (`index.docker.io` normalizes to it): on a
+deployment whose own registry is not Docker Hub, write a Docker Hub image with its host,
+`docker.io/library/python@sha256:…`; on a Docker-Hub-backed deployment, `library/python@sha256:…`
+is the Docker Hub image and is admitted as `<default>`. Don't work around a refusal by writing
+another host for the same registry (`registry-1.docker.io/…`): that host is its own key, refused
+unless an admin lists it, and listing it would bypass the repository allowlist.
+The default policy admits `<default>` and the popular public registries (`docker.io`, `ghcr.io`,
+`quay.io`, `mcr.microsoft.com`, `gcr.io`, `registry.k8s.io`, `public.ecr.aws`,
+`registry.access.redhat.com`, `icr.io` and `cgr.dev`), so a create from one needs no policy change.
+A deployment that stored a policy keeps it: one that omits `docker.io` or another of these hosts
+needs an admin to add it with one `PUT /v1/policy`; an admin narrows a host with
+`allowedRepositories`, or removes it from `allowedRegistries`.
 
 **Which profile a create names** is its gate: the policy's profiles, listed by `GET /v1/policy`.
 `base` needs no gate record. `benchmark` needs a gate record that passed and that an admin trusts
@@ -286,13 +294,20 @@ result.
 The commands that go through the API are as recorded in validation runs (answers abridged; their
 ids replaced by placeholders). **Both paths below ran end to end on a KVM host from a user's own
 images**, from create to retire, and so did the failures shown with them. Those runs had egress
-off: a self-serve template with `egress: true` is _(unverified)_ on these paths.
+off. A self-serve template with `egress: true` has since run end to end on a v0.12.0 deployment
+with auto-install and egress credentials: the host built it with the host's CA (`--egress-ca`,
+added automatically when the credentials drop-in exists), and a sandbox from it reached an
+allowlisted host. Egress is still only the host's allowlist, never the open internet.
 
 ### 4b.1 What you need, and what you get
 
 - **An image, pinned by digest** (`repository@sha256:<64 hex>`), from a registry the deployment's
   policy allows. Read it first: `GET /v1/policy` lists `allowedRegistries` and, per registry,
-  `allowedRepositories` (§3). Docker Hub is written with its host: `docker.io/library/python@sha256:…`.
+  `allowedRepositories` (§3). The default policy lists the common public registries, `docker.io`
+  among them; a deployment whose policy lists fewer refuses an image from an unlisted registry
+  (rule `registry`) until an admin adds it. On a deployment whose own registry is not Docker Hub,
+  write a Docker Hub image with its host (`docker.io/library/python@sha256:…`); on a
+  Docker-Hub-backed deployment, write it host-less (`library/python@sha256:…`).
 - **A Moca login** (`mocactl sbx login`) as an enrolled subject (in the deployment's
   `SBX_ALLOWED_SUBJECTS`, or enrolled by an admin with `mocactl sbx admin subjects enroll`), and
   room in your quota (`GET /v1/quota`).
@@ -326,9 +341,10 @@ A stranger's image usually fails as published, for reasons most images share:
 - **The guest agent's minimum is missing**, most often `file`, and any tool your spec's `tools` lists
   (`git`, `rg`, …).
 - **`ca-certificates`** is missing. A template with `egress: true` needs the system trust store for
-  HTTPS. On a host whose egress intercepts TLS (egress credentials), an operator's build with
-  `template-build.sh --egress-ca` bakes that host's CA into the store, and refuses a rootfs with no
-  `update-ca-certificates` or `update-ca-trust`; a self-serve build (the host agent's) bakes no CA.
+  HTTPS. On a host whose egress intercepts TLS (egress credentials), the build bakes that host's CA
+  into the store and refuses a rootfs with no `update-ca-certificates` or `update-ca-trust`: an
+  operator's build with `template-build.sh --egress-ca`, and a host agent's self-serve build, which
+  passes `--egress-ca` itself when the credentials drop-in exists (#923).
   Add it whenever you use egress: it costs little and keeps the template portable across hosts.
 
 The fix is a small layer on top of your image: a localhost `/etc/hosts`, the guest minimum, and
@@ -372,7 +388,7 @@ The fix is a small layer on top of your image: a localhost `/etc/hosts`, the gue
      "spec": {
        "guest_ram_mb": 4096,
        "vcpus": 2,
-       "egress": false,
+       "egress": true,
        "seed": "",
        "tools": ["bash", "python3"],
        "probe": {
@@ -386,8 +402,8 @@ The fix is a small layer on top of your image: a localhost `/etc/hosts`, the gue
    }
    ```
 
-   - **`egress: false`** is how it ran; `true` gives the sandbox the host's allowlisted egress
-     (§4b.3's `ca-certificates`, and §4b.6's egress records).
+   - **`egress: true`** gives the sandbox the host's allowlisted egress (§4b.3's `ca-certificates`,
+     and §4b.6's egress records); `false` gives it no network at all.
    - **No `skip_git_identity_check`.** The build tooling's git identity check passes an image with
      no git by itself (an image with no git has no commit to fail). And under every profile, a create
      that sets the field without a gate record showing commits refused (X5) is refused (X12). On
@@ -426,7 +442,9 @@ The fix is a small layer on top of your image: a localhost `/etc/hosts`, the gue
      line (`template_create_refused`); on your existing template, a `check` record of the refusal
      on its stream.
    - **A failed build** has a `reason` with a `step` and a `code` you can branch on, e.g.
-     step `probe` with code `probe_failed` (the probe didn't print what the spec expected), or step
+     step `probe` with code `probe_failed` (the probe didn't print what the spec expected), step
+     `image` with code `image_refused` (the light image check every build runs, whatever the
+     profile, found a broken or unsafe `/etc`: an `/etc/hosts` that is a symlink, say), or step
      `build` with code `build_failed` (no git, above). Section 10 lists the usual causes.
 
 5. **Use it:** activate it (`POST /v1/templates/<id>/activate`; with mocactl,
@@ -671,6 +689,7 @@ The gate's own refusals and the `X` rules a gated create can fail (`X1`, `X1.off
 | `409 template_exists`                             | the id is another subject's visible template, or one the deployment declares (another's private template answers `404 template_not_found`)                                                                                                        | another id; an admin can hand a declared id to you (`templates transfer`)                                                                                                                          |
 | `409 no_active_slot` (with `Retry-After`)         | every host holding the build is at its active limit, or short of memory                                                                                                                                                                           | retry after the wait it gives                                                                                                                                                                      |
 | `409 template_unavailable`                        | no registered build, no host reports holding it, or `reason: memfile_mismatch`; on a sandbox create or token mint also `reason` `not_installed`, `start_failed` or `install_failed` (with `Retry-After`): the host can't start the build's worker | follow the build until `registered`; ask the operator about the host; after `install_failed` (only where the host agent installs workers itself, with template auto-install), retry after the wait |
+| a build failed at `image`, code `image_refused`   | the light image check refused the image: its `/etc/hosts` is a symlink or not a file, or its `/etc` is missing or a link out of the tree                                                                                                          | the Moca minimum (§4b.3): a regular two-line `hosts` file; a missing `localhost` line only warns in the build log                                                                                  |
 | a build failed at `probe`                         | the probe printed something else, or `localhost` doesn't resolve                                                                                                                                                                                  | the Moca minimum (§4b.3); match what the probe prints exactly                                                                                                                                      |
 | an operator's build refused for egress            | `template-build.sh --egress-ca` on a rootfs without `ca-certificates`'s tools                                                                                                                                                                     | add `ca-certificates` to the layer                                                                                                                                                                 |
 

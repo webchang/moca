@@ -31,6 +31,13 @@
 #   SBX_OIDC_MAX_PENDING_PER_SOURCE
 #                           optional, with oidc only; live OIDC login starts one client address may
 #                           hold; empty (the default) is the control plane's 20, 0 turns it off
+#   SBX_OIDC_GROUP_CLAIM    optional, with oidc only (#1282); the id_token claim carrying the
+#                           user's groups (w3id emits `groups2`), for login-time enrollment:
+#                           membership in SBX_OIDC_ENROLL_GROUP enrolls, decided from the
+#                           verified token at login — stateless, no store writes, leaving the
+#                           group takes effect at the next login
+#   SBX_OIDC_ENROLL_GROUP   optional, with oidc only; the group whose membership means "may
+#                           enroll"; needs SBX_OIDC_GROUP_CLAIM
 #   SBX_ALLOWED_SUBJECTS    required; comma-separated github:<numeric id> or oidc:<provider sub>,
 #                           who may log in; also test:<n> with SBX_TEST_USERS (each n the count
 #                           mints)
@@ -85,11 +92,11 @@
 #   SBX_MAX_CONCURRENT_CREATES  optional; a positive whole number: sandbox creates one control-plane
 #                           replica runs at once before answering 503 server_busy (#1094). Unset,
 #                           no key is written and the control plane's default (16) applies.
-#   SBX_MODES_ALLOWED       optional; default per-exec,lease: the sandbox modes a user may pick, a
-#                           comma list of per-exec, lease and lease+processes (lease-mode spec §8.1).
-#                           Level 1 is allowed since the security review's §6 sign-off (#844); a
-#                           sandbox is still per-exec unless its owner picks lease. per-exec alone
-#                           turns lease mode off; lease+processes stays off unless listed
+#   SBX_MODES_ALLOWED       optional; default per-exec,lease,lease+processes: the sandbox modes a
+#                           user may pick, a comma list of per-exec, lease and lease+processes
+#                           (lease-mode spec §8.1). Level 1 is allowed since the security review's
+#                           §6 sign-off, level 2 since §7 (#844); a sandbox is still per-exec unless
+#                           its owner picks a lease mode. per-exec alone turns lease mode off
 #   SBX_IDLE_CEILING_S      optional; 300-86400, default 1800: the longest lease idle timeout an owner
 #                           may set, in seconds. Also every worker bundle's SH_LEASE_IDLE_CEILING_S, so
 #                           the control plane and the workers clamp alike; at least 300, the worker's
@@ -118,7 +125,8 @@
 #   SBX_EGRESS_CREDENTIAL_TTL_SECONDS   optional; 5-300 (the control plane's default is 60)
 #   SBX_STORAGE_CLASS       optional; the storageClassName written into every claim this deployment
 #                           renders (the redis StatefulSet's volumeClaimTemplates, the template
-#                           store's PVC, the egress credential store's PVC, and combined's
+#                           store's PVC (overridden by SBX_TEMPLATE_STORAGE_CLASS), the egress
+#                           credential store's PVC, and combined's
 #                           moca-credentials) -- for a cluster with NO default StorageClass, where
 #                           each claim would otherwise pend until patched by hand. Fresh claims
 #                           only: the class of anything that already exists is immutable (a redis
@@ -139,6 +147,16 @@
 #                           (no SBX_STORAGE_CLASS run applied it) is left alone with the knob unset.
 #                           With SBX_CREDENTIAL_STORE=vault there is no egress credential PVC to
 #                           carry a class: the ciphertext is in Vault.
+#   SBX_TEMPLATE_STORAGE_CLASS
+#                           optional; a storage-class name, as SBX_STORAGE_CLASS: the class for the
+#                           template store's claim alone (moca-sbx-templates). On a multi-zone
+#                           cluster a class that binds Immediately provisions each claim in a fixed
+#                           zone, so the store and the credentials claim can land in different
+#                           zones and the second never attaches to the control plane's node; a
+#                           WaitForFirstConsumer class binds each claim in the scheduling pod's
+#                           zone. Unset: SBX_STORAGE_CLASS. Needs SBX_TEMPLATE_STORE=1 (or
+#                           SBX_PROFILE=combined) and is checked like SBX_STORAGE_CLASS: a live
+#                           claim carrying another class is refused, never changed in place.
 #   SBX_CREDENTIAL_STORE    optional, with SBX_EGRESS_CREDENTIALS=1: file (default) or vault (moca#823).
 #                           file is the PVC store as before. vault points the control plane at a Vault
 #                           KV v2 instead -- no PVC and no Recreate, because the ciphertext is not on a
@@ -186,6 +204,31 @@
 #                           (^[a-z0-9][a-z0-9-]{0,30}$) whose sbx-host-agent may build templates
 #                           (template lifecycle spec §6.1); one bearer each in the Secret
 #                           sbx-template-hosts, and a host-agent bundle each
+#   SBX_TEMPLATE_POLICY_FILE optional, with SBX_TEMPLATE_STORE=1 (or SBX_PROFILE=combined; #1133): the
+#                           template policy (GET/PUT /v1/policy: profiles, envelopes, registries,
+#                           trusted gate records, quotas) as JSON, the bare policy or `mocactl sbx
+#                           policy --json` output. Written at the end of the run through the control
+#                           plane's own PUT /v1/policy, as a compare-and-set on the digest just read
+#                           (?expect=), with the installer bearer SH_INSTALLER_TOKEN (below) instead
+#                           of a login: so a widening needs no identity provider. A file that is not
+#                           one JSON object with a schema string and a profiles object is refused
+#                           before anything is applied; the rest is the control plane's to check, at
+#                           the write (nothing is written if it refuses). The run prints what the file
+#                           changes (a diff of the stored policy and the file), the control plane's
+#                           verdict on the write (POST /v1/policy/dry-run: a write it refuses is not
+#                           tried) and the new digest; a file equal to the stored policy writes
+#                           nothing. The digest it wrote is kept in the ConfigMap sbx-policy-applied,
+#                           with who ran the run (kubectl auth whoami) and when (UTC): a stored
+#                           policy this script did not write last (an admin's policy or quota write
+#                           through the API since, or a store this script never wrote a policy to) is
+#                           not replaced, the diff shown, unless SBX_ACK_POLICY=1. A new template store (no moca-sbx-templates claim
+#                           before the run) holds the image's default, which the file replaces as is.
+#                           Unset: no policy call, and nothing else changes
+#   SBX_ACK_POLICY          optional, with SBX_TEMPLATE_POLICY_FILE; unset or 1: let the file replace a
+#                           stored policy this script did not write last, per-subject quota overrides
+#                           (quotaBySubject) included. Pass it on the command line for that one run,
+#                           after reading the diff; kept in the env file, the next run would replace any
+#                           admin change made through the API since (with a warning, not a refusal)
 #   SBX_WORKSPACE_IMAGE_MB  optional; default 2048, at most 65536. NOT a worker's workspace size: that
 #                           is each snapshot's own drive (build-snapshot.sh --workspace-mb, default
 #                           2048, recorded as workspace_mb), which install-host.sh sets as the
@@ -250,14 +293,19 @@
 # jsonpath='{.data.SH_INSTALLER_TOKEN}' | base64 -d); rotate it by deleting the key and re-running
 # (the control plane rolls: moca-mu1 is in its settings hash). Refused everywhere when the key is
 # absent.
+# SBX_TEMPLATE_POLICY_FILE (#1133) writes the policy with the installer token, which the policy
+# routes take as a settings admin: this script reads it from moca-mu1 and presents it over `kubectl
+# exec` to the control plane's own port, on stdin, so no Route, CA or login is involved. The policy
+# records of those writes name the subject `installer`, as enrollment automation's do;
+# sbx-policy-applied (who ran the run, and when) tells them apart.
 # SBX_CLIENTS, increment 1a's static client tokens, is gone and refused.
 #
 # Re-runnable: every token, password, key and certificate is generated once and kept. A worker
 # dropped from SBX_WORKERS has its token revoked and its bundle deleted; the relay reads worker
 # tokens on each attach, so that acts at once. Both pods read everything else only at boot, so the
 # generated overlay stamps a hash on each pod template, over what that pod reads (the control
-# plane's over every setting and the public keyset; the relay's over its own settings and the
-# keyset), and a change rolls the pods that read it. Secret values never reach argv or the log: they travel through jq's
+# plane's over every setting it reads and the public keyset; the relay's over its own settings and
+# the keyset), and a change rolls the pods that read it. Secret values never reach argv or the log: they travel through jq's
 # environment or a builtin printf into a pipe, and messages name keys only.
 #
 # Writes deploy/sbx/.generated/: the applied overlay, workers/<id>/ (worker.env [+ relay-ca.crt],
@@ -350,6 +398,8 @@ validate() {
   else
     [[ -z "${SBX_CP_HEAP_MI:-}" ]] || die 'SBX_CP_HEAP_MI needs SBX_CP_MEMORY_MI (the limit it must stay under)'
   fi
+  [[ -z "${SBX_TEMPLATE_STORAGE_CLASS:-}" || "$SBX_TEMPLATE_STORAGE_CLASS" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] ||
+    die "SBX_TEMPLATE_STORAGE_CLASS must be a storage class name (lower-case alphanumerics, '-' and '.'), got '$SBX_TEMPLATE_STORAGE_CLASS'"
   [[ -n "${SBX_WORKERS:-}" ]] || die 'SBX_WORKERS is required: the template worker ids, space-separated'
   local seen=' ' w
   for w in $SBX_WORKERS; do
@@ -392,6 +442,17 @@ validate() {
       [[ -z "${!ov:-}" || "${!ov}" =~ ^(0|[1-9][0-9]{0,5})$ ]] ||
         die "$ov must be a whole number, 0 to 6 digits (empty: the default), got '${!ov}'"
     done
+    # A group without its claim would be refused by the control plane at boot; refuse it here,
+    # before anything applies (and name the claim's shape while at it: a printable token, no
+    # spaces — a group or claim name with a space is a typo).
+    if [[ -n "${SBX_OIDC_ENROLL_GROUP:-}" ]]; then
+      [[ -n "${SBX_OIDC_GROUP_CLAIM:-}" ]] ||
+        die 'SBX_OIDC_ENROLL_GROUP needs SBX_OIDC_GROUP_CLAIM (the id_token claim carrying the groups; w3id emits groups2)'
+      for gv in SBX_OIDC_GROUP_CLAIM SBX_OIDC_ENROLL_GROUP; do
+        [[ -z "${!gv:-}" || "${!gv}" =~ ^[[:graph:]]+$ ]] ||
+          die "$gv must be a single printable token, no spaces (got '${!gv}')"
+      done
+    fi
   fi
   [[ "${SBX_ALLOWED_SUBJECTS:-}" =~ $SUBJECTS_RE ]] ||
     die 'SBX_ALLOWED_SUBJECTS is required: comma-separated github:<numeric id>, oidc:<provider sub> or test:<n> (with SBX_TEST_USERS), no spaces'
@@ -456,7 +517,7 @@ validate() {
 
   : "${SBX_LIFETIME_DAYS:=7}" "${SBX_MAX_LIFETIME_DAYS:=30}" "${SBX_MAX_PER_SUBJECT:=3}" "${SBX_MAX_TOTAL:=40}" "${SBX_MAX_INFLIGHT:=2}"
   : "${SBX_WORKSPACE_IMAGE_MB:=2048}" "${SBX_TOKEN_TTL_MINUTES:=15}" "${SBX_RETENTION_DAYS:=14}"
-  : "${SBX_MODES_ALLOWED:=per-exec,lease}" "${SBX_IDLE_CEILING_S:=1800}" "${SBX_LEASE_CACHE_DROP_S:=30}"
+  : "${SBX_MODES_ALLOWED:=per-exec,lease,lease+processes}" "${SBX_IDLE_CEILING_S:=1800}" "${SBX_LEASE_CACHE_DROP_S:=30}"
   : "${SBX_LEASE_CACHE_DROP_CEILING_S:=1800}"
   [[ "$SBX_LIFETIME_DAYS" =~ ^([1-9]|[12][0-9]|30)$ ]] || die 'SBX_LIFETIME_DAYS must be a whole number of days, 1-30'
   [[ "$SBX_MAX_LIFETIME_DAYS" =~ ^([1-9]|[12][0-9]|30|off)$ ]] ||
@@ -556,6 +617,8 @@ validate() {
   # After the store: a template host may list no worker in SBX_EGRESS_HOSTS.
   validate_egress
   validate_release
+  # After the profile and the store: the policy lives in the template store.
+  validate_policy
 
   local pair
   for pair in ATTACH EXEC API MOCA; do
@@ -637,6 +700,7 @@ validate_store() {
       [[ -z "$AUTO_INSTALL" ]] || die 'SBX_TEMPLATE_AUTO_INSTALL=1 needs SBX_TEMPLATE_STORE=1 and SBX_TEMPLATE_HOSTS'
       [[ -z "${SBX_HOST_ACTIVE_LIMIT:-}" ]] || die 'SBX_HOST_ACTIVE_LIMIT needs SBX_TEMPLATE_STORE=1'
       [[ -z "${SBX_TEMPLATE_HOSTS:-}" ]] || die 'SBX_TEMPLATE_HOSTS needs SBX_TEMPLATE_STORE=1'
+      [[ -z "${SBX_TEMPLATE_STORAGE_CLASS:-}" ]] || die 'SBX_TEMPLATE_STORAGE_CLASS needs SBX_TEMPLATE_STORE=1'
       return 0
       ;;
     1) STORE_ON=1 ;;
@@ -652,6 +716,38 @@ validate_store() {
   [[ -z "$AUTO_INSTALL" || -n "$STORE_HOSTS" ]] || die 'SBX_TEMPLATE_AUTO_INSTALL=1 needs SBX_TEMPLATE_STORE=1 and SBX_TEMPLATE_HOSTS'
   # shellcheck disable=SC2086 # one argument per host; ids hold no whitespace
   STORE_HOSTS_JSON="$(jq -nc '[$ARGS.positional[] | {id: .}]' --args $STORE_HOSTS)"
+}
+
+# SBX_TEMPLATE_POLICY_FILE and SBX_ACK_POLICY (#1133). Sets POLICY_ON and POLICY_BODY (the policy as
+# compact JSON, its keys in the file's order: the control plane stores it as sent). The file is
+# either the bare policy or `mocactl sbx policy --json` output, whose "policy" is taken, as
+# `mocactl sbx policy apply --file` takes it. Only the shape is checked here, before anything is
+# applied: one JSON object with a schema string and a profiles object. The policy itself (every
+# profile, bound and registry) is the control plane's to check, at the write.
+POLICY_ON=''
+POLICY_BODY=''
+validate_policy() {
+  case "${SBX_ACK_POLICY:-}" in
+    '' | 1) ;;
+    *) die 'SBX_ACK_POLICY must be unset or 1' ;;
+  esac
+  if [[ -z "${SBX_TEMPLATE_POLICY_FILE:-}" ]]; then
+    [[ -z "${SBX_ACK_POLICY:-}" ]] || die 'SBX_ACK_POLICY needs SBX_TEMPLATE_POLICY_FILE'
+    return 0
+  fi
+  [[ -n "$STORE_ON" ]] ||
+    die 'SBX_TEMPLATE_POLICY_FILE needs the template store, where the policy lives: SBX_TEMPLATE_STORE=1 (or SBX_PROFILE=combined)'
+  [[ -f "$SBX_TEMPLATE_POLICY_FILE" && -r "$SBX_TEMPLATE_POLICY_FILE" ]] ||
+    die "SBX_TEMPLATE_POLICY_FILE must name a readable file, got '$SBX_TEMPLATE_POLICY_FILE'"
+  # -s: exactly one JSON value, so a file holding two (or none) is refused rather than half-read.
+  POLICY_BODY="$(jq -cs 'if length == 1 then .[0] else error("not one JSON value") end |
+      if type == "object" and has("policy") and (.policy | type) == "object" then .policy else . end' \
+    "$SBX_TEMPLATE_POLICY_FILE" 2>/dev/null)" ||
+    die "SBX_TEMPLATE_POLICY_FILE ($SBX_TEMPLATE_POLICY_FILE) is not one JSON value"
+  jq -e 'type == "object" and (.schema | type) == "string" and (.profiles | type) == "object"' \
+    <<<"$POLICY_BODY" >/dev/null ||
+    die "SBX_TEMPLATE_POLICY_FILE ($SBX_TEMPLATE_POLICY_FILE) is not a policy: give it as \`mocactl sbx policy --json\` prints it, or its \"policy\" alone"
+  POLICY_ON=1
 }
 
 # SBX_RELEASE_CONTROL (#338): on unless 0 (#879). Sets RELEASE_ON.
@@ -928,6 +1024,19 @@ preflight() {
   check_host_value SH_LEASE_CACHE_DROP_S "$SBX_LEASE_CACHE_DROP_S" 30
   check_host_value SH_LEASE_CACHE_DROP_CEILING_S "$SBX_LEASE_CACHE_DROP_CEILING_S" 1800
   check_unknown_bundles
+  check_policy_store
+}
+
+# With SBX_TEMPLATE_POLICY_FILE: whether the template store is new this run (no moca-sbx-templates
+# claim yet). A new store holds the image's default policy, adopted at its first boot, so the file
+# replaces it with no SBX_ACK_POLICY (apply_policy). Captured first (errexit): a failing get must
+# not read as "new". Sets POLICY_FRESH_STORE.
+POLICY_FRESH_STORE=''
+check_policy_store() {
+  [[ -n "$POLICY_ON" ]] || return 0
+  local claim
+  claim="$(kc get pvc moca-sbx-templates -n "$NS" --ignore-not-found -o name)"
+  [[ -n "$claim" ]] || POLICY_FRESH_STORE=1
 }
 
 # The maximum the control plane runs with now (sbx-settings), before this run writes its own: live
@@ -1019,8 +1128,9 @@ check_redis_image() {
   die "StatefulSet redis in $NS runs $image, not Valkey, and Valkey 9 (the default without SBX_REDIS_IMAGE) cannot read the RDB format 12 Redis 7.4 writes: redis-0 would crash-loop. Until the data is migrated, set SBX_REDIS_IMAGE to that image pinned by digest (repository[:tag]@sha256:<digest>; the running digest: kubectl -n $NS get pod redis-0 -o jsonpath='{.status.containerStatuses[0].imageID}'). See docs/operate/sandbox-service/runbook.md §2"
 }
 
-# Every PVC this run writes SBX_STORAGE_CLASS into (write_overlay emits one patch per name here; the
-# conditions mirror its, so a claim this run does not render is neither patched nor checked -- applying
+# Every PVC whose class this run writes (write_overlay emits one patch per name here; the template
+# store follows its own knob, the rest SBX_STORAGE_CLASS; the conditions mirror write_overlay's, so a
+# claim this run does not render is neither patched nor checked -- applying
 # it could not change the claim, and kustomize SKIPS a patch whose target nothing matches, silently and
 # with exit 0, so the class would simply never be applied rather than failing the build).
 rendered_pvc_claims() {
@@ -1053,6 +1163,24 @@ check_storage_class() {
   for claim in $(rendered_pvc_claims); do
     check_claim_class "$claim"
   done
+  [[ -z "$STORE_ON" && -z "$COMBINED" ]] || warn_immediate_store_class
+}
+
+# The store is a second block claim on the control plane, and the two must attach to the same node.
+# An Immediate class provisions in a fixed zone: on a multi-zone cluster the store and the
+# credential claim can land in different zones and the second never attaches. Only warn when a
+# second block claim is actually rendered -- with egress credentials off (or the Vault store) the
+# store is the control plane's only block claim, and an Immediate class is harmless there. Best
+# effort: the class may be unreadable with this operator's rights, and a single-zone cluster is
+# fine with it.
+warn_immediate_store_class() {
+  local class mode
+  [[ -n "$COMBINED" || (-n "$EGRESS_ON" && "$EGRESS_STORE" != vault) ]] || return 0
+  class="$(pvc_expected_class moca-sbx-templates)"
+  [[ -n "$class" ]] || return 0
+  mode="$(kc get storageclass "$class" -o jsonpath='{.volumeBindingMode}' 2>/dev/null || true)"
+  [[ "$mode" == Immediate ]] || return 0
+  log "WARNING: storage class $class (the template store's) binds immediately; on a cluster with more than one zone the control plane's two block claims (the credential store and the template store) can land in different zones and the second never attaches. Use a WaitForFirstConsumer class for SBX_TEMPLATE_STORAGE_CLASS, or keep the deployment single-zone."
 }
 
 # The redis half: $1 is the live StatefulSet's JSON, captured before anything else runs.
@@ -1074,40 +1202,65 @@ check_sts_class() {
   fi
 }
 
+# The class a rendered claim must carry, and the knob that sets it. The template store has its own
+# knob (SBX_TEMPLATE_STORAGE_CLASS) so a multi-zone cluster can bind it in the pod's zone without
+# moving the claims that already exist onto that class (their classes are immutable); every other
+# claim follows SBX_STORAGE_CLASS.
+pvc_expected_class() {
+  case "$1" in
+    moca-sbx-templates) printf '%s' "${SBX_TEMPLATE_STORAGE_CLASS:-${SBX_STORAGE_CLASS:-}}" ;;
+    *) printf '%s' "${SBX_STORAGE_CLASS:-}" ;;
+  esac
+}
+pvc_class_knob() {
+  case "$1" in
+    moca-sbx-templates)
+      if [[ -n "${SBX_TEMPLATE_STORAGE_CLASS:-}" ]]; then printf '%s' SBX_TEMPLATE_STORAGE_CLASS
+      else printf '%s' SBX_STORAGE_CLASS; fi ;;
+    *) printf '%s' SBX_STORAGE_CLASS ;;
+  esac
+}
+
 # The claim half (review round 3): PVC.spec.storageClassName is immutable once set (the API allows
 # only nil -> set), and apply_stack applies the claims in the same client-side apply of the overlay
 # as the StatefulSet, so a run whose knob disagrees with a live claim this run renders is the same
 # Forbidden one object later in the stream -- redis applies, then the claim fails, partway through.
 # A claim with NO class
 # passes in both directions: nil -> set is the one transition the API allows, and a knob-unset run
-# writes nothing. A knob-unset run is refused only when an earlier SBX_STORAGE_CLASS run applied the
-# live class, since only then does the apply drop it (#935). The claims come from the overlay,
+# writes nothing. A knob-unset run is refused only when an earlier run of the claim's knob applied
+# the live class, since only then does the apply drop it (#935). The claims come from the overlay,
 # which apply_stack applies client-side (`kc apply -k`): its three-way merge removes a field only
 # when the last-applied-configuration annotation has it and the new config does not. On a cluster
 # with a default StorageClass, the DefaultStorageClass admission plugin fills the class in when the
 # claim is created, so it is on the claim but not in last-applied, and a knob-unset apply leaves it
 # alone. The StatefulSet half above has no such case: admission does not fill volumeClaimTemplates.
 check_claim_class() {
-  local json live
+  local json live want knob hint=''
   # Captured first (errexit), as in check_redis_image: a failing get must not read as "no PVC".
   json="$(kc get pvc "$1" -n "$NS" --ignore-not-found -o json)"
   [[ -n "$json" ]] || return 0
   live="$(jq -r '.spec.storageClassName // empty' <<<"$json")"
   [[ -z "$live" ]] && return 0
-  if [[ -z "${SBX_STORAGE_CLASS:-}" ]]; then
+  want="$(pvc_expected_class "$1")"
+  knob="$(pvc_class_knob "$1")"
+  # The store has a second knob: when it is the one that must be set, name it too, so an operator
+  # whose other claims cannot move is not sent to migrate them.
+  [[ "$1" != moca-sbx-templates || "$knob" == SBX_TEMPLATE_STORAGE_CLASS ]] ||
+    hint=" (or set SBX_TEMPLATE_STORAGE_CLASS=$live to pin only the store)"
+  if [[ -z "$want" ]]; then
     case "$(claim_class_owner "$json")" in
       none)
-        log "PVC $1 carries storageClassName '$live' that no SBX_STORAGE_CLASS run applied (the cluster's default class); kept"
+        log "PVC $1 carries storageClassName '$live' that no $knob run applied (the cluster's default class); kept"
         return 0 ;;
       unknown)
-        die "PVC $1 in $NS carries storageClassName '$live', and its kubectl.kubernetes.io/last-applied-configuration annotation is not valid JSON, so this run cannot tell whether an earlier SBX_STORAGE_CLASS run applied the class (a knob-unset apply would then remove it, which the API refuses on a set class). Set SBX_STORAGE_CLASS=$live (the claim keeps that class either way)" ;;
+        die "PVC $1 in $NS carries storageClassName '$live', and its kubectl.kubernetes.io/last-applied-configuration annotation is not valid JSON, so this run cannot tell whether an earlier $knob run applied the class (a knob-unset apply would then remove it, which the API refuses on a set class). Set $knob=$live (the claim keeps that class either way)" ;;
     esac
   fi
-  if [[ -n "${SBX_STORAGE_CLASS:-}" ]]; then
-    [[ "$live" == "$SBX_STORAGE_CLASS" ]] ||
-      die "PVC $1 in $NS already exists with storageClassName '$live', which the API refuses to change in place (PVC.spec.storageClassName is immutable, apart from nil to set), so SBX_STORAGE_CLASS=$SBX_STORAGE_CLASS cannot be applied: keep SBX_STORAGE_CLASS=$live for this deployment (the claim keeps the class it was created with), or, to change it, kubectl -n $NS delete pvc $1 (its contents do not survive) and re-run"
+  if [[ -n "$want" ]]; then
+    [[ "$live" == "$want" ]] ||
+      die "PVC $1 in $NS already exists with storageClassName '$live', which the API refuses to change in place (PVC.spec.storageClassName is immutable, apart from nil to set), so $knob=$want cannot be applied: keep $knob=$live for this deployment (the claim keeps the class it was created with), or, to change it, kubectl -n $NS delete pvc $1 (its contents do not survive) and re-run$hint"
   else
-    die "PVC $1 in $NS carries storageClassName '$live' an earlier SBX_STORAGE_CLASS run set, and this run has SBX_STORAGE_CLASS unset: the apply would remove the field (the client-side merge drops what the last applied configuration had and this one lacks), which the API refuses on a set class. Set SBX_STORAGE_CLASS=$live (the claim keeps that class either way)"
+    die "PVC $1 in $NS carries storageClassName '$live' an earlier $knob run set, and this run has $knob unset: the apply would remove the field (the client-side merge drops what the last applied configuration had and this one lacks), which the API refuses on a set class. Set $knob=$live (the claim keeps that class either way)$hint"
   fi
 }
 
@@ -1510,13 +1663,13 @@ ensure_test_users() {
 
 # moca-settings (the keys base/control-plane.yaml reads) and sbx-settings (the sandbox profile's and
 # the relay's), then two hashes of what each pod reads at boot (write_overlay stamps them, so a change
-# rolls the pod that reads it): SETTINGS_HASH, the control plane's, covers every setting, the public
-# keyset, the certificates and moca-mu1's keys; RELAY_HASH covers only the relay's
-# (ocp-sbx/patch-relay.yaml: the issuer and the in-flight cap) with the keyset and the certificates. So a template, subject or quota
-# change rolls the control plane alone and leaves running Execs be (docs/operate/sandbox-service/runbook.md §5). Runs after
-# route_cert: it reads exec-ca.crt.
+# rolls the pod that reads it): SETTINGS_HASH, the control plane's, covers every setting the control
+# plane reads, the public keyset, the certificates and moca-mu1's keys; RELAY_HASH covers only the
+# relay's (ocp-sbx/patch-relay.yaml: the issuer and the in-flight cap) with the keyset and the certificates. So a template, subject or quota
+# change rolls the control plane alone and leaves running Execs be (docs/operate/sandbox-service/runbook.md §5), and a
+# relay-only setting (the in-flight cap) rolls the relay alone (#1214). Runs after route_cert: it reads exec-ca.crt.
 ensure_settings() {
-  local ca='' moca sbx relay keys attach_crt exec_crt moca_crt mu1 egress hosts release
+  local ca='' moca sbx relay relay_only keys attach_crt exec_crt moca_crt mu1 egress hosts release
   [[ ! -f "$GEN/exec-ca.crt" ]] || ca="$(cat "$GEN/exec-ca.crt")"
   # The TTLs are '' (the control plane's defaults); the base reads both keys, so both must exist.
   # The identity block follows the provider: github writes only the client id (an empty
@@ -1536,6 +1689,13 @@ ensure_settings() {
       'SH_SESSION_TOKEN_TTL_SECONDS=' "SH_IDENTITY_PROVIDER=oidc" "SH_OIDC_ISSUER=$SBX_OIDC_ISSUER"
       "SH_OIDC_CLIENT_ID=$SBX_OIDC_CLIENT_ID" "SH_OIDC_REDIRECT_URI=$SBX_OIDC_REDIRECT_URI")
     [[ -z "${SBX_OIDC_SCOPE:-}" ]] || moca+=("SH_OIDC_SCOPE=$SBX_OIDC_SCOPE")
+    # Login-time enrollment from the id_token's group claim (#1282): the claim that carries
+    # the user's groups (w3id emits `groups2`), the group whose membership means "may enroll",
+    # and optionally the group whose membership means "admin". Written only when set, so an
+    # off run's apply prunes the keys again; the control plane reads the claim at login and
+    # never writes the store.
+    [[ -z "${SBX_OIDC_GROUP_CLAIM:-}" ]] || moca+=("SH_OIDC_GROUP_CLAIM=$SBX_OIDC_GROUP_CLAIM")
+    [[ -z "${SBX_OIDC_ENROLL_GROUP:-}" ]] || moca+=("SH_OIDC_ENROLL_GROUP=$SBX_OIDC_ENROLL_GROUP")
     # The client address behind the Route (#716, #937): the per-source login bound keys on the
     # X-Forwarded-For entry the sbx-api Route appends, so the hop count is 1 unless the operator
     # sets another (the control plane's own default, 0, would key every login by the router's
@@ -1568,7 +1728,7 @@ ensure_settings() {
   [[ -z "$MAX_LIFETIME_S" ]] || sbx+=("SH_SANDBOX_MAX_LIFETIME_SECONDS=$MAX_LIFETIME_S")
   sbx+=("SH_SANDBOX_TOKEN_TTL_SECONDS=$TOKEN_TTL_S"
     "SH_SANDBOX_RETENTION_SECONDS=$RETENTION_S" "SH_SANDBOX_MAX_PER_SUBJECT=$SBX_MAX_PER_SUBJECT"
-    "SH_SANDBOX_MAX_TOTAL=$SBX_MAX_TOTAL" "SH_SANDBOX_MAX_INFLIGHT=$SBX_MAX_INFLIGHT"
+    "SH_SANDBOX_MAX_TOTAL=$SBX_MAX_TOTAL"
     "SH_SANDBOX_MODES_ALLOWED=$SBX_MODES_ALLOWED" "SH_SANDBOX_IDLE_CEILING_S=$SBX_IDLE_CEILING_S"
     "SH_SANDBOX_CACHE_DROP_CEILING_S=$SBX_LEASE_CACHE_DROP_CEILING_S")
   [[ -z "$ca" ]] || sbx+=("SH_SANDBOX_EXEC_CA=$ca")
@@ -1596,8 +1756,13 @@ ensure_settings() {
       [[ -z "${SBX_VAULT_NAMESPACE:-}" ]] || sbx+=("VAULT_NAMESPACE=$SBX_VAULT_NAMESPACE")
     fi
   fi
+  # Keys only the relay reads (#1214): in sbx-settings, which both pods read key by key, but in
+  # RELAY_HASH alone, so changing one rolls the relay and leaves the control plane be. The control
+  # plane never maps them (ocp-sbx/patch-control-plane.yaml); setup.test.sh checks that every key
+  # it does map is in SETTINGS_HASH, so a control-plane key cannot move here unnoticed.
+  relay_only=("SH_SANDBOX_MAX_INFLIGHT=$SBX_MAX_INFLIGHT")
   apply_configmap moca-settings "${moca[@]}"
-  apply_configmap sbx-settings "${sbx[@]}"
+  apply_configmap sbx-settings "${sbx[@]}" "${relay_only[@]}"
   # Captured first, so a failing `kubectl get` stops the run (errexit) rather than hashing without it.
   # The certificates are in the hash because ghostunnel reads its own only at start: a renewed one
   # must roll the relay, or it keeps serving the old one until that expires.
@@ -1640,7 +1805,7 @@ ensure_settings() {
   } | openssl dgst -sha256 -hex | awk '{print substr($NF, 1, 16)}')"
   [[ "$SETTINGS_HASH" =~ ^[0-9a-f]{16}$ ]] || die 'could not hash the settings (openssl dgst)'
   # The relay's env from sbx-settings, by key, as patch-relay.yaml names them.
-  relay=('SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' "SH_SANDBOX_MAX_INFLIGHT=$SBX_MAX_INFLIGHT")
+  relay=('SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' "${relay_only[@]}")
   [[ -z "$AUTO_INSTALL" ]] || relay+=('SH_WORKER_TOKENS=1')
   RELAY_HASH="$({
     printf '%s\n' "${relay[@]}"
@@ -1769,18 +1934,19 @@ write_overlay() {
     printf '      - { op: add, path: /spec/template/metadata/annotations/sbx.moca.dev~1settings-hash, value: "%s" }\n' "$RELAY_HASH"
     # SBX_STORAGE_CLASS: one storageClassName on every claim this run renders, for a cluster with
     # no default StorageClass (without one, each PVC pends until an operator patches it by hand).
-    # Each patch targets a resource this run actually renders: a patch naming an absent PVC fails
-    # the kustomize build, so each component's is emitted only when that component is on. The
-    # value is quoted like the settings hashes above: a name the regex accepts but YAML would read
-    # as a non-string (123, 1e3) must fail the render, not silently change type. Fresh claims
-    # only -- a claim that already exists keeps the class it was created with, and the redis
-    # StatefulSet's templates cannot change at all once it exists (check_storage_class refuses
-    # that before anything is applied).
+    # The template store's own knob (SBX_TEMPLATE_STORAGE_CLASS, defaulting to SBX_STORAGE_CLASS)
+    # overrides it for that claim alone, so a multi-zone cluster can put the store on a
+    # WaitForFirstConsumer class without changing the classes of claims that already exist. Each
+    # patch targets a resource this run actually renders: a patch naming an absent PVC fails the
+    # kustomize build, so each component's is emitted only when that component is on. The value is
+    # quoted like the settings hashes above: a name the regex accepts but YAML would read as a
+    # non-string (123, 1e3) must fail the render, not silently change type. Fresh claims only -- a
+    # claim that already exists keeps the class it was created with, and the redis StatefulSet's
+    # templates cannot change at all once it exists (check_storage_class refuses that before
+    # anything is applied).
+    local store_class="${SBX_TEMPLATE_STORAGE_CLASS:-${SBX_STORAGE_CLASS:-}}"
     if [[ -n "${SBX_STORAGE_CLASS:-}" ]]; then
       printf '  - target: { kind: StatefulSet, name: redis }\n    patch: |-\n      - { op: add, path: /spec/volumeClaimTemplates/0/spec/storageClassName, value: "%s" }\n' "$SBX_STORAGE_CLASS"
-      if [[ -n "$STORE_ON" || -n "$COMBINED" ]]; then
-        printf '  - target: { kind: PersistentVolumeClaim, name: moca-sbx-templates }\n    patch: |-\n      - { op: add, path: /spec/storageClassName, value: "%s" }\n' "$SBX_STORAGE_CLASS"
-      fi
       # Mirrors rendered_pvc_claims: the vault store renders no credential PVC, so emitting the patch
       # would leave a target kustomize matches nothing for (it tolerates that silently, which is worse
       # than refusing -- the class would simply never be applied anywhere).
@@ -1790,6 +1956,9 @@ write_overlay() {
       # ocp-combined's own claim (pvc-credentials.yaml): the harness's file credential store.
       [[ -z "$COMBINED" ]] ||
         printf '  - target: { kind: PersistentVolumeClaim, name: moca-credentials }\n    patch: |-\n      - { op: add, path: /spec/storageClassName, value: "%s" }\n' "$SBX_STORAGE_CLASS"
+    fi
+    if [[ (-n "$STORE_ON" || -n "$COMBINED") && -n "$store_class" ]]; then
+      printf '  - target: { kind: PersistentVolumeClaim, name: moca-sbx-templates }\n    patch: |-\n      - { op: add, path: /spec/storageClassName, value: "%s" }\n' "$store_class"
     fi
     printf 'images:\n'
     image_entry ghcr.io/rossoctl/moca "$SBX_IMAGE"
@@ -2008,6 +2177,137 @@ write_store_bundles() {
   done
 }
 
+# SBX_TEMPLATE_POLICY_FILE (#1133), the run's last step: the policy written through the control
+# plane's own validated path, PUT /v1/policy as a compare-and-set (?expect=, the digest just read),
+# as `mocactl sbx policy apply` writes it, with the installer bearer (SH_INSTALLER_TOKEN, from
+# moca-mu1) instead of a login: the policy routes take it as a settings admin. The requests
+# go over `kubectl exec` into a ready control-plane pod, to its own port (node's fetch, the image's
+# runtime), so only this run's kubeconfig is needed: no Route, CA or identity provider. The bearer
+# and the body travel on stdin (jq reads the bearer from its environment), never in argv or the log.
+# POLICY_REQUEST reads one {token, method, path[, body]} and prints one {status, body}.
+POLICY_REQUEST='let s = "";
+process.stdin.on("data", (c) => (s += c));
+process.stdin.on("end", async () => {
+  const r = JSON.parse(s);
+  const o = { method: r.method, headers: { authorization: "Bearer " + r.token } };
+  if ("body" in r) {
+    o.headers["content-type"] = "application/json";
+    o.body = JSON.stringify(r.body);
+  }
+  let out;
+  try {
+    const port = process.env.SH_CONTROL_PLANE_PORT || "8080";
+    const res = await fetch("http://127.0.0.1:" + port + r.path, o);
+    out = { status: res.status, body: await res.text() };
+  } catch (e) {
+    out = { status: 0, body: JSON.stringify({ error: "unreachable", message: String(e && e.message) }) };
+  }
+  process.stdout.write(JSON.stringify(out) + "\n");
+});'
+# policy_call POD METHOD PATH [BODY_FILE]: one request; prints {status, body}. The bearer is $S_0.
+policy_call() {
+  {
+    if [[ -n "${4:-}" ]]; then
+      jq -nc --arg m "$2" --arg p "$3" --slurpfile b "$4" '{token: env.S_0, method: $m, path: $p, body: $b[0]}'
+    else
+      jq -nc --arg m "$2" --arg p "$3" '{token: env.S_0, method: $m, path: $p}'
+    fi
+  } | kc exec -i -n "$NS" "$1" -c control-plane -- node -e "$POLICY_REQUEST"
+}
+# policy_refusal RESPONSE: "<status> <code>: <message>" from a control-plane answer, for a message.
+policy_refusal() {
+  jq -r '"\(.status) " + ((.body | fromjson? // {}) | "\(.error // "no error code"): \(.message // "no message")")' <<<"$1"
+}
+# record_policy DIGEST: sbx-policy-applied, the digest this script wrote (or found equal to the
+# file), who ran the run (the kubeconfig's user, `kubectl auth whoami`; unknown when the cluster does
+# not answer it) and when, in UTC.
+record_policy() {
+  local who
+  who="$(kc auth whoami -o jsonpath='{.status.userInfo.username}' 2>/dev/null)" || who=''
+  [[ -n "$who" ]] || who=unknown
+  apply_configmap sbx-policy-applied "SH_POLICY_DIGEST=$1" "SH_POLICY_APPLIED_BY=$who" \
+    "SH_POLICY_APPLIED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+apply_policy() {
+  [[ -n "$POLICY_ON" ]] || return 0
+  local pod
+  # A Ready pod that is not terminating: after the rollout, the one running this run's settings.
+  pod="$(kc get pods -n "$NS" -l app=moca-control-plane -o json | jq -r '[.items[] |
+      select(.metadata.deletionTimestamp == null and .status.phase == "Running" and
+        any(.status.conditions[]?; .type == "Ready" and .status == "True"))][0].metadata.name // empty')"
+  [[ -n "$pod" ]] ||
+    die 'no ready moca-control-plane pod to write SBX_TEMPLATE_POLICY_FILE through: the policy is unchanged (everything else is applied); re-run once the control plane is ready'
+  local dir
+  dir="$(mktemp -d)"
+  (
+    trap 'rm -rf "$dir"' EXIT
+    chmod 700 "$dir"
+    S_0="$(json_value "$(secret_json moca-mu1)" SH_INSTALLER_TOKEN)"
+    [[ -n "$S_0" ]] || die 'moca-mu1 holds no SH_INSTALLER_TOKEN: the policy is unchanged; re-run'
+    export S_0
+    local r st digest last why new record
+    r="$(policy_call "$pod" GET /v1/policy)"
+    st="$(jq -r .status <<<"$r")"
+    [[ "$st" == 200 ]] ||
+      die "GET /v1/policy answered $(policy_refusal "$r"): the policy is unchanged (everything else is applied). A 401 means the control plane does not take SH_INSTALLER_TOKEN on the policy routes: its image predates #1296"
+    jq -e '.body | fromjson | (.digest | test("^sha256:[0-9a-f]{64}$")) and (.policy | type) == "object"' <<<"$r" >/dev/null ||
+      die 'GET /v1/policy answered no policy and digest: the policy is unchanged'
+    digest="$(jq -r '.body | fromjson | .digest' <<<"$r")"
+    jq -S '.body | fromjson | .policy' <<<"$r" >"$dir/stored.json"
+    printf '%s\n' "$POLICY_BODY" >"$dir/body.json"
+    jq -S . "$dir/body.json" >"$dir/file.json"
+    last="$(kc get configmap sbx-policy-applied -n "$NS" --ignore-not-found -o json | jq -r '.data.SH_POLICY_DIGEST // empty')"
+    if cmp -s "$dir/stored.json" "$dir/file.json"; then
+      log "template policy: no change (SBX_TEMPLATE_POLICY_FILE is the stored policy, $digest)"
+      [[ "$last" == "$digest" ]] || record_policy "$digest"
+      exit 0
+    fi
+    # What the file changes, by line of the key-sorted JSON (the stored policy first): diff's own
+    # two header lines name temporary files, so they are dropped.
+    log "template policy: SBX_TEMPLATE_POLICY_FILE changes the stored policy ($digest):"
+    { diff -u "$dir/stored.json" "$dir/file.json" || true; } | tail -n +3 >&2
+    # The control plane's own verdict on that write (POST /v1/policy/dry-run, #1206): the PUT's
+    # checks in the PUT's order, the same refusal, nothing stored. A write it refuses is not tried.
+    # A control plane before API 1.55.0 has no such route and answers 404: the diff is the preview.
+    r="$(policy_call "$pod" POST "/v1/policy/dry-run?expect=$digest" "$dir/body.json")"
+    st="$(jq -r .status <<<"$r")"
+    case "$st" in
+      200)
+        log "template policy: the control plane's dry run admits the write (digest $(jq -r '.body | fromjson | .digest // "none"' <<<"$r"))"
+        jq -r '.body | fromjson | .narrowed[]? | "  would be private: \(.template) build \(.buildId)"' <<<"$r" >&2
+        ;;
+      404) log 'template policy: this control plane has no dry run (before API 1.55.0); the diff above is the preview' ;;
+      409) die "template policy not written: it changed between this run's read and its dry run ($(policy_refusal "$r")); re-run" ;;
+      *) die "template policy not written: the control plane's dry run refuses it: $(policy_refusal "$r"). Fix SBX_TEMPLATE_POLICY_FILE and re-run (everything else is applied)" ;;
+    esac
+    # Never silently revert a recorded change: replace only the policy this script wrote last, or a
+    # new store's default, unless the operator acknowledges it.
+    if [[ "$last" != "$digest" && -z "$POLICY_FRESH_STORE" ]]; then
+      if [[ -z "$last" ]]; then
+        why='this script has not written a policy to this template store before, so the stored one may hold an admin'"'"'s changes'
+      else
+        why="the stored policy is not the one this script wrote last ($last): an admin changed it through the API since (a policy or quota write)"
+      fi
+      [[ "${SBX_ACK_POLICY:-}" == 1 ]] ||
+        die "template policy not written: $why. The diff above is what the file would replace, per-subject quota overrides (quotaBySubject) included. Fold the stored changes into the file (mocactl sbx policy --json) and re-run, or re-run with SBX_ACK_POLICY=1 to make the file win (everything else is applied)"
+      log "WARNING: SBX_ACK_POLICY=1: the file replaces a stored policy this script did not write last ($digest)"
+    fi
+    r="$(policy_call "$pod" PUT "/v1/policy?expect=$digest" "$dir/body.json")"
+    st="$(jq -r .status <<<"$r")"
+    case "$st" in
+      200) ;;
+      409) die "template policy not written: it changed between this run's read and its write ($(policy_refusal "$r")); re-run" ;;
+      *) die "template policy not written: PUT /v1/policy answered $(policy_refusal "$r"). Fix SBX_TEMPLATE_POLICY_FILE and re-run (everything else is applied)" ;;
+    esac
+    new="$(jq -r '.body | fromjson | .digest // empty' <<<"$r")"
+    record="$(jq -r '.body | fromjson | .record // empty' <<<"$r")"
+    [[ "$new" =~ ^sha256:[0-9a-f]{64}$ ]] || die 'PUT /v1/policy answered 200 with no digest: check the policy (mocactl sbx policy --verbose)'
+    record_policy "$new"
+    log "template policy written: digest $new (record $record), was $digest"
+    jq -r '.body | fromjson | .narrowed[]? | "  now private: \(.template) build \(.buildId)"' <<<"$r" >&2
+  )
+}
+
 main() {
   parse_args "$@"
   validate
@@ -2030,6 +2330,7 @@ main() {
   write_overlay
   apply_stack
   write_bundles
+  apply_policy
   if [[ -n "$COMBINED" ]]; then
     log "combined control plane ready: api https://$SBX_API_HOST  moca https://$SBX_MOCA_HOST  attach https://$SBX_ATTACH_HOST:443  exec https://$SBX_EXEC_HOST:443"
   else

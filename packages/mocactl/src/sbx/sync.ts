@@ -2,9 +2,8 @@ import { rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ApiError, TOKEN_CODES } from '../api/errors.js';
 import { describeError } from '../core/messages.js';
-import { sanitizeRemote } from '../core/sanitize.js';
+import { sanitizeCell, sanitizeRemote } from '../core/sanitize.js';
 import {
-  CLAUDE_PROMPT_PICK,
   ConfigConflict,
   cortexMode,
   takeBackAgentConfig,
@@ -21,6 +20,7 @@ import {
 import type { SbxSandbox } from './api.js';
 import {
   createWaitingForActivation,
+  displayWidth,
   failed,
   namedText,
   SBX_EXIT,
@@ -44,18 +44,20 @@ import {
   bindingUrl,
   capture,
   hasUnpulled,
+  patchChanges,
   planPush,
   pushTree,
   repoId,
   UnpulledError,
   writeBinding,
+  type FileChange,
   type PushPlan,
 } from './push.js';
 
 /**
  * `mocactl sbx up`, `push` and `pull` (SBX0 §6.1, §6.2): the commands over push.ts. Every message
  * is on stderr; stdout carries only what a script reads (the sandbox id from `up`, the patch from
- * `pull`).
+ * `pull`, the file list from `status`).
  */
 
 /** The template `up` and `create` use when none is given (spec §6.1). */
@@ -220,7 +222,7 @@ export async function cmdPull(
       else c.io.out(patch.toString());
     }
     if (!f.apply) return SBX_EXIT.ok;
-    const touched = await applyPatch(f.root!, patch, { warn: (w) => say(c, w) });
+    await applyPatch(f.root!, patch, { warn: (w) => say(c, w) });
     try {
       await advanceBaseline(x.exec, undefined, tree, { signal: c.signal });
     } catch (err) {
@@ -232,12 +234,94 @@ export async function cmdPull(
       );
       return SBX_EXIT.failed;
     }
+    // Listed only once applied and recorded, so a listing that fails can neither block the
+    // apply nor change what its refusals say.
+    let changes: FileChange[];
+    try {
+      changes = await patchChanges(patch);
+    } catch (err) {
+      c.io.err(
+        `applied the sandbox's changes (listing them failed: ` +
+          `${sanitizeRemote(err instanceof Error ? err.message : String(err))})`,
+      );
+      return SBX_EXIT.ok;
+    }
+    const more = moreText(changes, MAX_LISTED);
     c.io.err(
-      `applied the sandbox's changes to ${touched.length} ${touched.length === 1 ? 'file' : 'files'} ` +
-        `(${patch.length} bytes of patch)`,
+      `applied the sandbox's changes to ${changesHead(changes)}:\n` +
+        changesText(changes.slice(0, MAX_LISTED)) +
+        (more ? `\n${more}` : ''),
     );
     return SBX_EXIT.ok;
   });
+}
+
+/**
+ * `mocactl sbx status`: every file in the sandbox's patch since the last pull, one a line, on
+ * stdout (empty when there is none); the heading and the hint are on stderr. It runs none of
+ * `pull --apply`'s checks, which may still refuse the patch whole (agent configuration, hooks,
+ * .git, .sbx, a nested repository). Read-only: nothing is applied and the baseline stays.
+ */
+export async function cmdStatus(c: SbxCtx, id: string, factory?: ExecFactory): Promise<number> {
+  return withExec(c, id, factory, async (x) => {
+    const { patch } = await capture(x.exec, undefined, { signal: c.signal, listing: true });
+    if (patch.length === 0) {
+      c.io.err('no changes in the sandbox since the last pull');
+      return SBX_EXIT.ok;
+    }
+    const changes = await patchChanges(patch);
+    c.io.err(`the sandbox has changed ${changesHead(changes)} since the last pull:`);
+    c.io.out(changesText(changes) + '\n');
+    c.io.err(
+      'mocactl sbx pull prints the patch; mocactl sbx pull --apply applies it here, unless it ' +
+        'writes files a pull never changes',
+    );
+    return SBX_EXIT.ok;
+  });
+}
+
+/** How many files a list names before it says how many more. */
+export const MAX_LISTED = 50;
+
+/** `3 files (+14 -5)`: the count, and the lines added and deleted in the text files. */
+function changesHead(changes: FileChange[]): string {
+  const sum = (k: 'added' | 'deleted') => changes.reduce((n, ch) => n + (ch[k] ?? 0), 0);
+  const files = `${changes.length} ${changes.length === 1 ? 'file' : 'files'}`;
+  return `${files} (+${sum('added')} -${sum('deleted')})`;
+}
+
+/**
+ * One line per file: its status (A, M, D, R, C), its path (a rename's `old -> new`) and its line
+ * counts. Every path is the sandbox's to choose, so each is made safe for a terminal and kept to
+ * one line, and padded by its display width (displayWidth), not its UTF-16 length.
+ */
+export function changesText(changes: FileChange[]): string {
+  const names = changes.map((ch) =>
+    ch.from === undefined
+      ? sanitizeCell(ch.path)
+      : `${sanitizeCell(ch.from)} -> ${sanitizeCell(ch.path)}`,
+  );
+  const width = Math.min(60, Math.max(...names.map(displayWidth)));
+  const pad = (s: string) => s + ' '.repeat(Math.max(0, width - displayWidth(s)));
+  return changes
+    .map((ch, i) => `  ${ch.status} ${pad(names[i]!)}  ${countText(ch)}`.trimEnd())
+    .join('\n');
+}
+
+/**
+ * After `pull --apply`, a list cut to `max` files: the line that says how many more, or undefined.
+ * They are in the working tree by then, so git lists them.
+ */
+export function moreText(changes: FileChange[], max: number): string | undefined {
+  if (changes.length <= max) return undefined;
+  return `  and ${changes.length - max} more (git status lists them all)`;
+}
+
+function countText(ch: FileChange): string {
+  if (ch.added === undefined || ch.deleted === undefined) return '(binary)';
+  return [ch.added ? `+${ch.added}` : '', ch.deleted ? `-${ch.deleted}` : '']
+    .filter(Boolean)
+    .join(' ');
 }
 
 export interface UpFlags extends PushFlags {
@@ -247,6 +331,11 @@ export interface UpFlags extends PushFlags {
   /** `--lifetime`, in seconds: sent when `up` creates; a reused sandbox keeps its own. */
   idleLifetimeS?: number;
   noAgentConfig: boolean;
+  /**
+   * `--no-move-allow`: stop on an allow rule for a local tool in `.claude/settings.json` instead
+   * of moving it to `.claude/settings.local.json` (#1231).
+   */
+  noMoveAllow?: boolean;
   /** `--cortex`: Cortex's moca-sandbox script blocks local tools, so none are denied. */
   cortex?: boolean;
   /** The id in `.sbx/sandbox.json`, if valid. */
@@ -354,7 +443,7 @@ export async function cmdUp(
   // bound or pushed; it is written after the push, so the push carries the developer's tree.
   if (!f.noAgentConfig) {
     try {
-      writeAgentConfig(root, { dryRun: true, cortex });
+      writeAgentConfig(root, { dryRun: true, cortex, moveAllow: f.noMoveAllow !== true });
     } catch (err) {
       if (!(err instanceof ConfigConflict)) throw err;
       say(c, err.message);
@@ -405,19 +494,33 @@ export async function cmdUp(
   if (code !== SBX_EXIT.ok) return code;
   if (!f.noAgentConfig) {
     try {
-      const { changed } = writeAgentConfig(root, { cortex, mode: s.mode });
+      const { changed, moved } = writeAgentConfig(root, {
+        cortex,
+        mode: s.mode,
+        moveAllow: f.noMoveAllow !== true,
+      });
       if (cortex) c.io.err(CORTEX_NOTE);
+      if (moved.length) {
+        c.io.err(
+          `moved ${moved.length} allow ${moved.length === 1 ? 'rule' : 'rules'} for local tools ` +
+            `from .claude/settings.json to .claude/settings.local.json, where the deny list up ` +
+            `writes outranks them (mocactl sbx rm moves them back; --no-move-allow stops up ` +
+            `instead): ${moved.join(', ')}`,
+        );
+      }
       if (changed.length) {
         c.io.err(`configured Claude Code, OpenCode, IBM Bob and Pi: ${changed.join(', ')}`);
-        // enabledMcpjsonServers does not suppress the prompt on a first session (#577), and its
-        // highlighted default declines, which leaves the agent with no tools at all. Say so here:
-        // by the time it appears, this output is the only place the recovery was ever named.
+        // The server prompt this warning used to describe is gone (#1266): with the folder trusted
+        // and enabledMcpjsonServers set, Claude Code asks nothing about the server. The remaining
+        // first-run question is folder trust, and its highlighted default exits. Say so here: by
+        // the time it appears, this output is the only place the recovery was ever named.
         c.io.err(
-          `start claude in ${root} (not a subdirectory); the first session asks about the ` +
-            `sandbox MCP server, and the highlighted default declines — choose ` +
-            `"${CLAUDE_PROMPT_PICK}", or start it with mocactl sbx claude, which registers the ` +
-            `server for that run and asks nothing about it — Claude Code may still ask once ` +
-            `whether you trust the folder (mocactl sbx doctor tells you how to undo a decline)`,
+          `start claude in ${root} (not a subdirectory); the first session asks whether you ` +
+            `trust the folder, and the highlighted default exits — answer yes (mocactl sbx ` +
+            `doctor tells you how to undo a decline). The sandbox server itself needs no ` +
+            `approval: up lists it in the project's settings. For a one-off or headless run, ` +
+            `mocactl sbx claude loads the server for that run instead, so claude -p gets the ` +
+            `sandbox tools in any folder, trusted or not`,
         );
       }
     } catch (err) {

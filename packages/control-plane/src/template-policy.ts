@@ -17,6 +17,45 @@ export const POLICY_SCHEMA = 'moca-template-policy/1';
 /** The rule ids a profile's `requires` may name: the ones checkCreate acts on. */
 export const PROFILE_RULES = ['X1', 'X10', 'X11', 'X12', 'X14', 'X15'] as const;
 
+/** A rule id a profile's `requires` may name. */
+export type ProfileRule = (typeof PROFILE_RULES)[number];
+
+/** What a rule a profile can require means, as GET /v1/policy serves it (`rules`, #1131). */
+export interface RuleDescription {
+  /** One line: what a create on a profile requiring the rule must show. */
+  summary: string;
+}
+
+/**
+ * What each rule in PROFILE_RULES means, in one line (#1131), so a client without the repository
+ * can say what a profile's `requires` asks: GET /v1/policy serves it as `rules`, beside the policy
+ * (not in it, so the policy's digest is unchanged). The keys are exactly PROFILE_RULES: a rule id
+ * added there without a line here fails the typecheck, and test/policy-rules.test.ts fails when a
+ * rule checkCreate acts on is missing here, or a rule listed here is one checkCreate never checks.
+ * GATING-RULES.md stays the normative text.
+ */
+export const PROFILE_RULE_DESCRIPTIONS: Readonly<Record<ProfileRule, RuleDescription>> = {
+  X1: {
+    summary:
+      "a gate record for this image, trusted under the profile's rule, whose gate passed in full",
+  },
+  X10: { summary: "the spec names the image's gate record (source_record_digest)" },
+  X11: { summary: 'no network (egress false)' },
+  X12: {
+    summary: 'the git identity check is skipped only where the gate record shows commits refused',
+  },
+  X14: {
+    summary:
+      "spec.probe_status says the probe's expectation was measured in a VM or under emulation",
+  },
+  X15: { summary: "size exactly the profile's" },
+};
+
+/** GET /v1/policy's `rules`: each PROFILE_RULES id, in order, with its description (a copy). */
+export function profileRuleDescriptions(): Record<string, RuleDescription> {
+  return Object.fromEntries(PROFILE_RULES.map((id) => [id, { ...PROFILE_RULE_DESCRIPTIONS[id] }]));
+}
+
 export interface Profile {
   /** Rule ids beyond the base rules (from PROFILE_RULES); the benchmark profile's are the X rules. */
   requires: string[];
@@ -58,6 +97,11 @@ export interface Policy {
    * Registry hosts an image may come from (the first path component of `repository@sha256:...`).
    * A reference with no host (`images/moca-microvm@...`) is the build host's default
    * registry, allowed as `<default>`. Hosts compare case-insensitively.
+   *
+   * The default policy admits `<default>` and the popular public registries (Docker Hub, GHCR,
+   * Quay, Microsoft, Google, Kubernetes, AWS Public ECR, Red Hat, IBM and Chainguard), so a
+   * subject can build from them without an admin widening the policy first. Narrow one down with
+   * `allowedRepositories`, or take it out of `allowedRegistries`.
    */
   allowedRegistries: string[];
   /**
@@ -99,14 +143,63 @@ export interface Policy {
  */
 export const quotaFor = (pol: Policy, subject: string): Quota & { owned: number } => {
   const over = pol.quotaBySubject?.[subject];
-  const { memoryMib: _m, ...counters } = over ?? pol.quota;
+  const { memoryMib: _m, sandboxes: _s, ...counters } = over ?? pol.quota;
   const memoryMib = over?.memoryMib ?? pol.quota.memoryMib;
+  const sandboxes = over?.sandboxes ?? pol.quota.sandboxes;
   return {
     ...counters,
     owned: over?.owned ?? ownedLimit(pol.quota),
     ...(memoryMib !== undefined ? { memoryMib } : {}),
+    ...(sandboxes !== undefined ? { sandboxes } : {}),
   };
 };
+
+/** A subject's live-sandbox cap in force (#1208), and where it comes from. */
+export interface SandboxCap {
+  limit: number;
+  /**
+   * 'subject': its override's `sandboxes`; 'default': the default quota's; 'settings': neither sets
+   * one, or the one set is above the deployment's cap, so `SH_SANDBOX_MAX_PER_SUBJECT` holds.
+   */
+  source: 'subject' | 'default' | 'settings';
+}
+
+/**
+ * The live-sandbox cap for `subject` (#1208): its override's `sandboxes`, else the default's, else
+ * `ceiling` (the deployment's `SH_SANDBOX_MAX_PER_SUBJECT`), and never above `ceiling`. A pure
+ * function of the policy and the ceiling, as quotaFor is of the policy.
+ */
+export function sandboxCapFor(pol: Policy, subject: string, ceiling: number): SandboxCap {
+  const own = pol.quotaBySubject?.[subject]?.sandboxes;
+  const [v, source] =
+    own !== undefined
+      ? [own, 'subject' as const]
+      : pol.quota.sandboxes !== undefined
+        ? [pol.quota.sandboxes, 'default' as const]
+        : [ceiling, 'settings' as const];
+  return v > ceiling ? { limit: ceiling, source: 'settings' } : { limit: v, source };
+}
+
+/**
+ * The `sandboxes` values of `next` above `ceiling` that `before` does not already hold (#1208): what
+ * a quota or policy write is refused for. One already stored (above a ceiling lowered since) is left
+ * alone, so a write that does not touch it is not refused for it; it reads as the ceiling.
+ */
+export function sandboxCapProblems(next: Policy, before: Policy, ceiling: number): string[] {
+  const out: string[] = [];
+  const over = (v: number | undefined, was: number | undefined) =>
+    v !== undefined && v > ceiling && v !== was;
+  if (over(next.quota.sandboxes, before.quota.sandboxes))
+    out.push(
+      `quota.sandboxes (${next.quota.sandboxes}) must not exceed the deployment's per-user cap (SH_SANDBOX_MAX_PER_SUBJECT, ${ceiling})`,
+    );
+  for (const [s, q] of Object.entries(next.quotaBySubject ?? {}))
+    if (over(q.sandboxes, before.quotaBySubject?.[s]?.sandboxes))
+      out.push(
+        `quotaBySubject.${s}.sandboxes (${q.sandboxes}) must not exceed the deployment's per-user cap (SH_SANDBOX_MAX_PER_SUBJECT, ${ceiling})`,
+      );
+  return out;
+}
 
 /** A subject's memory allowance in force (§5.1), and where it comes from. */
 export interface MemoryAllowance {
@@ -156,10 +249,25 @@ export interface Quota {
    * Optional: an override without it gets the default's; with neither, memoryFor says what holds.
    */
   memoryMib?: number;
+  /**
+   * Live sandboxes a subject may hold at once (#1208), on the sandbox profile: a per-user cap within
+   * the deployment's, `SH_SANDBOX_MAX_PER_SUBJECT`, which stays the most any user may have (a write
+   * above it is refused; a stored value above a ceiling lowered since is read as the ceiling).
+   * Optional: an override without it gets the default's; with neither, the deployment's cap holds.
+   * 0 allows no live sandbox (unset is not 0: it falls to the default, then the setting).
+   */
+  sandboxes?: number;
 }
 
-/** The counters a quota holds; `owned` and `memoryMib` are optional. */
-export const QUOTA_KEYS = ['templates', 'buildsQueued', 'active', 'owned', 'memoryMib'] as const;
+/** The counters a quota holds; `owned`, `memoryMib` and `sandboxes` are optional. */
+export const QUOTA_KEYS = [
+  'templates',
+  'buildsQueued',
+  'active',
+  'owned',
+  'memoryMib',
+  'sandboxes',
+] as const;
 
 /** The `owned` quota of a policy that does not set one. */
 export const DEFAULT_OWNED = 200;
@@ -208,7 +316,22 @@ export const DEFAULT_POLICY: Policy = {
     },
   },
   defaultProfile: 'base',
-  allowedRegistries: ['<default>'],
+  // The build host's own registry (Moca's curated images), and the popular public registries, so
+  // self-serve creates need no policy change for them. Admins narrow any of these with
+  // allowedRepositories, or remove one here.
+  allowedRegistries: [
+    '<default>',
+    'docker.io',
+    'ghcr.io',
+    'quay.io',
+    'mcr.microsoft.com',
+    'gcr.io',
+    'registry.k8s.io',
+    'public.ecr.aws',
+    'registry.access.redhat.com',
+    'icr.io',
+    'cgr.dev',
+  ],
   trustedGateRecords: [],
   quota: { templates: 100, buildsQueued: 10, active: 8, owned: DEFAULT_OWNED },
 };
@@ -927,6 +1050,8 @@ export function policyProblems(p: unknown): string[] {
     out.push('quota.owned, when set, must be a whole number');
   if (q && q.memoryMib !== undefined && !(int(q.memoryMib) && q.memoryMib >= 0))
     out.push('quota.memoryMib, when set, must be a whole number');
+  if (q && q.sandboxes !== undefined && !(int(q.sandboxes) && q.sandboxes >= 0))
+    out.push('quota.sandboxes, when set, must be a whole number');
   const by = (o as { quotaBySubject?: unknown }).quotaBySubject;
   if (by !== undefined) {
     if (typeof by !== 'object' || by === null || Array.isArray(by))
@@ -939,17 +1064,18 @@ export function policyProblems(p: unknown): string[] {
         // rather than a policy.json the control plane refuses to read.
         if (!MEMBER_SUBJECT_RE.test(s) && !/^test:[1-9][0-9]*$/.test(s))
           out.push(`quotaBySubject: ${s} is not a subject (${MEMBER_SUBJECT_FORMS}, or test:<n>)`);
-        // An override holds the counters alone (#748), owned and memoryMib optional: nothing else
-        // is kept in the policy.
+        // An override holds the counters alone (#748), owned, memoryMib and sandboxes optional:
+        // nothing else is kept in the policy.
         const ov = v as Partial<Quota> | undefined;
         if (
           !quotaOk(v) ||
           (ov?.owned !== undefined && !(int(ov.owned) && ov.owned >= 0)) ||
           (ov?.memoryMib !== undefined && !(int(ov.memoryMib) && ov.memoryMib >= 0)) ||
+          (ov?.sandboxes !== undefined && !(int(ov.sandboxes) && ov.sandboxes >= 0)) ||
           Object.keys(v as object).some((k) => !(QUOTA_KEYS as readonly string[]).includes(k))
         )
           out.push(
-            `quotaBySubject.${s} must hold whole numbers templates, buildsQueued, active, optionally owned, memoryMib, and nothing else`,
+            `quotaBySubject.${s} must hold whole numbers templates, buildsQueued, active, optionally owned, memoryMib, sandboxes, and nothing else`,
           );
       }
   }

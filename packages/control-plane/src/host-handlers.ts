@@ -2,7 +2,8 @@ import { CpError } from './errors.js';
 import { DEFAULT_WORKER_TOKEN_TTL_S } from './host-config.js';
 import { asRecord, auditBestEffort, membershipNow, seconds } from './handler-util.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
-import { buildRecordOf, recordDigest } from './provenance.js';
+import { buildRecordOf, canonicalJson, recordDigest, sha256Hex } from './provenance.js';
+import { limitsOf, narrowLimits, type HostLimits } from './host-limits.js';
 import {
   buildById,
   buildByRef,
@@ -111,14 +112,31 @@ export function buildJobSpec(
 }
 
 /**
- * The workers of the builds a host holds (its last inventory): whose sandboxes it may report. The
- * inventory is the host's own claim, not checked against placement or the attaching host: hosts
- * are trusted, so a host's events reach only its own sandboxes when its inventory is true, and a
- * host that claims a build it does not run can write into that build's sandboxes' egress logs.
+ * The workers a host serves: whose sandboxes it may report. Three sources.
+ *
+ * The workers its agent reports running (the inventory's `memory.runningWorkers`, kept in
+ * `HostState.memory.running`): every active `sbx-worker@` unit, which names a declared worker — one
+ * imported from `SH_SANDBOX_TEMPLATES`, which has no build a host could hold — on every deployment,
+ * credentials or not. Without it, a declared worker's sandboxes' events were counted as another
+ * client's (#1267). The inventory is the host's own claim, as for `holds`: hosts are trusted.
+ *
+ * The declared workers `SH_EGRESS_HOSTS` gives this host (`config.sandbox.egress`), when egress
+ * credentials are on: it keeps a declared worker whose unit has stopped since, so the last events
+ * of a just-ended sandbox are taken through the grace, as a held build's are. The operator's map is
+ * the per-host assignment used when credentials are on.
+ *
+ * The builds a host holds (its last inventory), for store-built workers. The inventory is the
+ * host's own claim, not checked against placement or the attaching host: hosts are trusted, so a
+ * host's events reach only its own sandboxes when its inventory is true, and a host that claims a
+ * build it does not run can write into that build's sandboxes' egress logs.
  */
 async function hostWorkers(deps: CpDeps, host: string): Promise<Set<string>> {
-  const holds = deps.hosts?.get(host)?.holds ?? {};
   const out = new Set<string>();
+  const st = deps.hosts?.get(host);
+  for (const w of st?.memory?.running ?? []) out.add(w);
+  for (const h of deps.config.sandbox?.egress?.hosts ?? [])
+    if (h.id === host) for (const w of h.workers) out.add(w);
+  const holds = st?.holds ?? {};
   for (const d of (await deps.templates?.list()) ?? [])
     for (const b of d.builds) if (b.worker && holds[b.buildId] !== undefined) out.add(b.worker);
   return out;
@@ -205,19 +223,60 @@ export interface HostState {
    * host with no registry configured, and from an older agent.
    */
   registrySha256?: string;
+  /**
+   * The limits as the agent reported them, when an admin's narrowing (#1210, host-limits.ts) is
+   * set for the host: `limits` then holds the narrowed values every reader places by. Absent:
+   * `limits` is what the agent reported.
+   */
+  reported?: HostState['limits'];
 }
 
-/** In-memory host state; the inventory is re-sent on every poll, so a restart loses nothing durable. */
+/**
+ * In-memory host state; the inventory is re-sent on every poll, so a restart loses nothing durable.
+ * An admin's narrowing of a host's limits (#1210) is applied here, on every inventory and at once
+ * when it changes, so placement, preemption, a lease's default length and the hosts block all
+ * read the narrowed limits through `limits`, and none of them needs to know a narrowing exists.
+ */
 export class HostRegistry {
   private readonly hosts = new Map<string, HostState>();
+  /** host id -> the admin's narrowing (host-limits.ts), as the hosts store holds it. */
+  private readonly narrowed = new Map<string, HostLimits>();
+  constructor(narrowings: Iterable<[string, HostLimits]> = []) {
+    for (const [id, n] of narrowings) this.narrowed.set(id, limitsOf(n));
+  }
   /**
    * buildId -> its worker, and until when (epoch s) a turn of a session pinned to it keeps that
    * worker as a live sandbox does (busyWorkers): set by each turn's credential exchange
    * (holdPinnedWorker). In memory, as the host state: a restart forgets it until the next turn.
    */
   private readonly sessionUse = new Map<string, { worker: string; until: number }>();
+  /** Stores a host's state from its inventory: `st.limits` as reported, narrowed here. */
   set(id: string, st: HostState): void {
-    this.hosts.set(id, st);
+    const { reported: _old, ...rest } = st;
+    this.hosts.set(id, this.narrow(id, rest));
+  }
+  /** Sets (or clears, undefined) a host's narrowing, and applies it to its state at once. */
+  setNarrowing(id: string, n: HostLimits | undefined): void {
+    if (n && Object.keys(limitsOf(n)).length) this.narrowed.set(id, limitsOf(n));
+    else this.narrowed.delete(id);
+    const st = this.hosts.get(id);
+    if (!st) return;
+    const { reported, ...rest } = st;
+    this.hosts.set(id, this.narrow(id, { ...rest, limits: reported ?? st.limits }));
+  }
+  /** A host's narrowing, if one is set. */
+  narrowing(id: string): HostLimits | undefined {
+    return this.narrowed.get(id);
+  }
+  /** The limits as the host's agent last reported them, before any narrowing. */
+  reportedLimits(id: string): HostState['limits'] | undefined {
+    const st = this.hosts.get(id);
+    return st ? (st.reported ?? st.limits) : undefined;
+  }
+  private narrow(id: string, st: HostState): HostState {
+    const n = this.narrowed.get(id);
+    if (!n) return st;
+    return { ...st, limits: narrowLimits(st.limits, n), reported: st.limits };
   }
   get(id: string): HostState | undefined {
     return this.hosts.get(id);
@@ -870,13 +929,55 @@ export const HOST_HANDLERS: Record<string, Handler> = {
    */
   hostWanted: async (ctx, deps) => {
     const host = hostOf(ctx);
-    const nowS = seconds(deps);
-    const grace = (deps.hosts?.get(host)?.idleGraceSeconds ?? 0) > 0;
-    const answer = await wantedAnswer(deps, host, nowS, hostViewsOf(deps), grace);
-    const egressSids = egressAccepts(await hostSandboxes(deps, host, nowS), nowS)
-      .map((r) => r.wsk)
-      .sort();
-    return { ...answer, body: { ...answer.body, egressSids } };
+    const { since, waitS } = wantedWaitOf(ctx);
+    // The hold's budget counts from the request's arrival, reads included (#1315): each read
+    // lists the catalog and the sandboxes, which can take seconds under load.
+    const arrived = deps.now();
+    /** The longest read of this request so far, in ms: what one more read is expected to take. */
+    let readMs = 0;
+    const read = async () => {
+      const t0 = deps.now();
+      const nowS = seconds(deps);
+      const grace = (deps.hosts?.get(host)?.idleGraceSeconds ?? 0) > 0;
+      const answer = await wantedAnswer(deps, host, nowS, hostViewsOf(deps), grace);
+      const egressSids = egressAccepts(await hostSandboxes(deps, host, nowS), nowS)
+        .map((r) => r.wsk)
+        .sort();
+      readMs = Math.max(readMs, deps.now() - t0);
+      return { ...answer, body: { ...answer.body, egressSids } };
+    };
+    let answer = await read();
+    // Without `wait` the answer is today's, at once, and carries no `version`, so an older agent
+    // sees nothing new. With `wait` it carries the wanted state's version; with `since` equal to
+    // it, the request is held until the state changes or `wait` runs out (#1281).
+    if (waitS === undefined) return answer;
+    let version = wantedVersion(answer.body);
+    if (since === version && waitS > 0) {
+      // The wanted state is computed on every read, and part of it changes with time alone (a
+      // lease running out, an idle grace ending, a preempt ask's TTL, the egress grace), so the
+      // held read re-reads it rather than waiting on a write. Each re-read is the read an agent's
+      // poll makes: wantedAnswer's side effects on the host registry (the preempt asks, a stored
+      // refusal cleared) are idempotent across reads (an ask keeps its first time), so re-reading
+      // applies nothing a sequence of polls would not. One control-plane replica today: the
+      // activate and the held request meet in this process, so no change signal is shared.
+      // The answer ends within `wait` of the request's arrival, whatever the read time (#1315):
+      // a re-read is started only while the time left covers the longest read so far, so it
+      // finishes by the deadline; past that point the last answer is the one given.
+      const deadline = arrived + waitS * 1000;
+      const left = () => deadline - deps.now() - readMs;
+      const wake = deps.wantedWake;
+      const sleep =
+        deps.wantedSleep ??
+        ((ms: number, signal?: AbortSignal) =>
+          wake ? wake.wait(ms, signal) : realSleep(ms, signal));
+      while (version === since && left() > 0 && !ctx.signal?.aborted) {
+        await sleep(Math.min(WANTED_RECHECK_MS, left()), ctx.signal);
+        if (ctx.signal?.aborted || left() < 0) break;
+        answer = await read();
+        version = wantedVersion(answer.body);
+      }
+    }
+    return { ...answer, body: { ...answer.body, version } };
   },
 
   /**
@@ -896,7 +997,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
    * same). `active` still comes from the relay only; the host's last refusal, kept with its code
    * and time, can give an `unavailable` build its reason (activation.ts failureOfRefusal).
    */
-  hostWorkerReport: async (ctx, deps) => {
+  hostWorkerReport: withWake(async (ctx, deps) => {
     const host = hostOf(ctx);
     const { cat, prov } = catalogOf(deps);
     const b = asRecord(ctx.body);
@@ -1050,7 +1151,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       st.holds = holds;
     }
     return { status: 200, body: { recorded: event } };
-  },
+  }),
 
   /**
    * A worker token (self-serve templates §3.2) for the worker of a registered, host-managed build,
@@ -1118,7 +1219,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     return { status: 200, body: { token, expiresAt: exp } };
   },
 
-  hostInventory: async (ctx, deps) => {
+  hostInventory: withWake(async (ctx, deps) => {
     const host = hostOf(ctx);
     const b = asRecord(ctx.body);
     const holds: Record<string, string> = {};
@@ -1172,7 +1273,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       ...(reg ? { registrySha256: reg } : {}),
     });
     return { status: 200, body: { host, holds: Object.keys(holds).length } };
-  },
+  }),
 
   hostClaimBuilds: async (ctx, deps) => {
     const host = hostOf(ctx);
@@ -1597,6 +1698,85 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     };
   },
 };
+
+/**
+ * The longest a held wanted read takes (#1281), from the request's arrival to its answer, the
+ * reads included (#1315): under the routes' and proxies' idle timeouts.
+ */
+export const WANTED_WAIT_MAX_S = 25;
+/**
+ * How often a held wanted read re-reads the wanted state with nothing to wake it (#1281): the
+ * changes no write is behind (a lease, idle grace, preempt ask or egress grace running out, a
+ * worker attaching to the relay). A re-read lists the whole catalog, so not more often; a write
+ * or a host report wakes it at once (WantedWake).
+ */
+export const WANTED_RECHECK_MS = 3000;
+/** A version is the digest's prefix: `w1:` and 32 hex characters. */
+const WANTED_VERSION_RE = /^w1:[0-9a-f]{32}$/;
+
+/**
+ * The long-poll parameters of a wanted read (#1281): `wait` (whole seconds, 0 to 25; above 25 is
+ * held to 25) and `since` (a version an earlier answer carried). Absent `wait`: no version, no hold.
+ */
+function wantedWaitOf(ctx: RequestCtx): { since?: string; waitS?: number } {
+  const w = ctx.query.get('wait');
+  const s = ctx.query.get('since');
+  if (w === null) {
+    if (s !== null) throw new CpError('invalid_request', 'since needs wait');
+    return {};
+  }
+  if (!/^\d{1,6}$/.test(w)) throw new CpError('invalid_request', 'wait must be whole seconds');
+  if (s !== null && !WANTED_VERSION_RE.test(s))
+    throw new CpError('invalid_request', 'since must be a version a wanted answer carried');
+  return { waitS: Math.min(Number(w), WANTED_WAIT_MAX_S), ...(s !== null ? { since: s } : {}) };
+}
+
+/**
+ * The wanted state's version (#1281): a digest of what the agent acts on (`run`, `stop`, `remove`,
+ * `preempt`, `starting`, `graced`), not of `egressSids`, which changes with every sandbox and
+ * would wake the agent for nothing it starts or stops. None of these carries a per-read field.
+ */
+export function wantedVersion(body: Record<string, unknown>): string {
+  // Each list sorted (by each entry's canonical JSON): the lists follow the catalog's order in
+  // places, which is not stable across reads, and a reordering is no change the agent acts on.
+  const sorted = (v: unknown) =>
+    Array.isArray(v) ? v.map((x) => canonicalJson(x)).sort() : (v ?? null);
+  const { run, stop, remove, preempt, starting, graced } = body;
+  const key = JSON.stringify({
+    run: sorted(run),
+    stop: sorted(stop),
+    remove: sorted(remove),
+    preempt: sorted(preempt),
+    starting: sorted(starting),
+    graced: sorted(graced),
+  });
+  return `w1:${sha256Hex(key).slice(0, 32)}`;
+}
+
+/** Fires the held wanted reads' wake after a host report, whatever its answer (#1281). */
+function withWake(h: Handler): Handler {
+  return async (ctx, deps) => {
+    try {
+      return await h(ctx, deps);
+    } finally {
+      deps.wantedWake?.fire();
+    }
+  };
+}
+
+/** A real wait of `ms`, ended early by `signal`. */
+function realSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const t = setTimeout(done, ms);
+    function done() {
+      clearTimeout(t);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    }
+    signal?.addEventListener('abort', done, { once: true });
+  });
+}
 
 /**
  * The wanted answer (§6.3), for GET /v1/hosts/{host}/wanted: `run` in the wanted order (first

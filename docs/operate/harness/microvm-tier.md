@@ -206,7 +206,9 @@ Opt-in flags, all off by default (a default build is unchanged):
   guest keeps the drive size its snapshot was built with and cannot mount a larger image
   ([#907](https://github.com/rossoctl/moca/issues/907)), so the size is a build-time choice, per
   snapshot; a worker's per-run `workspace.img` (`SH_WORKSPACE_IMAGE_MB`) must be this size, which
-  the sandbox service's `install-host.sh` sets from the manifest. Not for `cloud-hypervisor`, whose
+  the sandbox service's `install-host.sh` sets from the manifest. A worker whose configured image is
+  larger than the recorded drive refuses to start, naming both sizes, rather than failing the
+  startup probe with only `mount /workspace exited 32`. Not for `cloud-hypervisor`, whose
   `/workspace` is a virtio-fs directory.
 - `--skip-git-identity-check`: build an image with no git identity, one that refuses agent commits on
   purpose (a benchmark testbed whose patch must stay a diff against a fixed baseline). The skip is
@@ -491,9 +493,11 @@ the end less the one at the start. A command killed for memory shows `oom_kills=
 not measure it (an agent older than this field), since `0` is a measured "none". The memory figures
 and `oom_kills` are reported on a failed Exec too (a timeout, or a shell that died), from an agent
 that answers errors with them; an older agent reports `0` and `-1` there. The same agent also
-reports a failed Exec's dropped output: when a timed-out Exec, or one whose shell died, had its
-output capped, the client now gets the `Dropped` notice for that stream, as after a success. Before,
-a failed Exec sent none.
+sends a failed Exec's dropped byte counts, and the worker's session now receives them, but nothing
+changes on the wire: a timeout or a guest error still reaches the client as an `error` event, which
+has no `truncated` field. What changes is the worker's journal: a failed Exec whose stderr was cut
+now logs `session: req_id <n> dropped <bytes> bytes of stderr at the buffer cap; …`, as a success
+does. A cut stdout on a failed Exec is not logged.
 
 `template` and `manifest` name the build the worker serves: its `SANDBOX_TEMPLATE` (`""` when it
 serves none) and its snapshot manifest's hash, the build id, so a line joins to its build without

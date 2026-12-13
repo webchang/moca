@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.54.0
+  version: 1.57.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -50,9 +50,10 @@ components:
       scheme: bearer
       description: |
         The operator's static `SH_INSTALLER_TOKEN` (sandbox members API): admits the /v1/subjects
-        routes only, acting as the synthetic `installer` subject with the admin role. With none
-        configured every call is refused. An admin's API token is accepted on the same routes
-        instead.
+        routes and the operator routes — /v1/policy and its dry run, /v1/quota (#1295), and /v1/hosts
+        and its limits (#1210) —
+        acting as the synthetic `installer` subject with the admin role. With none configured every
+        call is refused. An admin's API token is accepted on the same routes instead.
     egress:
       type: http
       scheme: bearer
@@ -65,8 +66,8 @@ components:
       scheme: bearer
       description: |
         One template host agent's token (`SH_HOST_TOKEN_<ID>`, `SH_TEMPLATE_HOSTS`; template
-        lifecycle spec §6.1); admits the /v1/hosts/{host}/ routes for that host only. Distinct
-        from every egress and janitor token; no user or admin token is accepted there.
+        lifecycle spec §6.1); admits the host agent's /v1/hosts/{host}/ routes for that host only
+        (not /v1/hosts/{host}/limits, an admin's). Distinct from every egress and janitor token; no user or admin token is accepted there.
   parameters:
     sessionId:
       name: id
@@ -647,6 +648,7 @@ components:
           createdAt,
           expiresAt,
           terminatedAt,
+          dismissedAt,
           labels,
           mode,
           idleTimeoutS,
@@ -699,6 +701,12 @@ components:
         terminatedAt:
           type: [integer, 'null']
           description: epoch seconds; the delete time or expiresAt; null while ready
+        dismissedAt:
+          type: [integer, 'null']
+          description: |
+            epoch seconds: when the owner deleted the sandbox after it had expired; `reason` stays
+            `expired`. Clients hide a dismissed sandbox from the owner's list as they hide a deleted
+            one. Null otherwise
         labels:
           type: object
           maxProperties: 16
@@ -1182,7 +1190,10 @@ components:
           items: { type: string }
           description: |
             registry hosts. `<default>` is a reference with no host, which the build host pulls from
-            its own configured registry; Docker Hub is `docker.io` (`index.docker.io` reads as it)
+            its own configured registry; Docker Hub is `docker.io` (`index.docker.io` reads as it).
+            The default policy admits `<default>` and the popular public registries: `docker.io`,
+            `ghcr.io`, `quay.io`, `mcr.microsoft.com`, `gcr.io`, `registry.k8s.io`,
+            `public.ecr.aws`, `registry.access.redhat.com`, `icr.io` and `cgr.dev`
         allowedRepositories:
           type: object
           additionalProperties:
@@ -1259,6 +1270,16 @@ components:
             without it has the default's. With neither set it reads as 0 when worker tokens are on
             (`SH_WORKER_TOKENS=1`), and when they are off no allowance applies and `active` counts
             as before
+        sandboxes:
+          type: integer
+          minimum: 0
+          description: >-
+            1.56.0, the live sandboxes a subject may hold at once, on the sandbox profile: a
+            per-user cap within the deployment's (`SH_SANDBOX_MAX_PER_SUBJECT`, the most any user
+            may have). A write above the deployment's cap is refused (`400 invalid_request`); one
+            stored above a cap the operator lowered since reads as that cap. 0 allows no live
+            sandbox. Optional, and unset is not 0: an override without it has the default's; with
+            neither set the deployment's cap applies
     QuotaWrite:
       type: object
       description: |
@@ -1272,6 +1293,7 @@ components:
         active: { type: integer, minimum: 0 }
         owned: { type: integer, minimum: 0 }
         memoryMib: { type: integer, minimum: 0 }
+        sandboxes: { type: integer, minimum: 0 }
     MemoryCharge:
       type: object
       description: 1.45.0, one build charged to its owner's memory allowance
@@ -1297,6 +1319,24 @@ components:
             `moca-gate-record/1`): a record of it needs `gate.floor_checked_offline: true` for
             X1.offline. On GET /v1/policy only; absent from an older control plane, read as the
             default
+        rules:
+          type: object
+          description: |
+            1.54.0 (#1131). What each rule a profile's `requires` may name means, keyed by rule id
+            (X1, X10, X11, X12, X14, X15), from the same definitions the create's checks act on.
+            Beside `policy`, not in it, so `digest` is unchanged, and a policy write never sends it.
+            On GET /v1/policy only; absent from an older control plane. A client that finds no
+            entry for a rule names the rule without a meaning.
+            The normative definitions are GATING-RULES.md's.
+          additionalProperties: { $ref: '#/components/schemas/RuleDescription' }
+    RuleDescription:
+      type: object
+      required: [summary]
+      description: 1.54.0, what a rule a profile can require means
+      properties:
+        summary:
+          type: string
+          description: one line, what a create on a profile requiring the rule must show
     EffectiveSettings:
       type: object
       required: [schema, policy, settings]
@@ -1348,6 +1388,53 @@ components:
         writer:
           type: string
           description: how it is changed (a mocactl command, a route, or a deploy step)
+    HostLimitValues:
+      type: object
+      required: [activeLimit, idleLimitSeconds, agentInstall]
+      properties:
+        activeLimit: { type: integer }
+        idleLimitSeconds:
+          { type: integer, description: '0: the host sets none (a lease defaults to 3600 s)' }
+        agentInstall: { type: boolean }
+    TemplateHost:
+      type: object
+      description: 1.57.0, one template host as `GET /v1/hosts` lists it (#1210)
+      required: [id, configured, reportedAt, reported, limits, effective]
+      properties:
+        id: { type: string }
+        configured: { type: boolean, description: 'whether SH_TEMPLATE_HOSTS lists it' }
+        reportedAt:
+          {
+            type: [integer, 'null'],
+            description: 'epoch seconds of its last inventory to this replica',
+          }
+        reported:
+          description: the limits of its last inventory; null before it reported
+          oneOf: [{ $ref: '#/components/schemas/HostLimitValues' }, { type: 'null' }]
+        limits:
+          description: an admin's narrowing; null when none
+          oneOf:
+            - type: 'null'
+            - type: object
+              required: [by, since]
+              properties:
+                activeLimit: { type: integer }
+                idleLimitSeconds: { type: integer }
+                autoInstall: { type: boolean, enum: [false] }
+                by: { type: string, description: 'the admin who made the last change' }
+                since: { type: integer, description: 'epoch seconds of the last change' }
+        effective:
+          description: what placement uses, the reported limits lowered by the narrowing; null before it reported
+          oneOf: [{ $ref: '#/components/schemas/HostLimitValues' }, { type: 'null' }]
+    TemplateHostChange:
+      allOf:
+        - $ref: '#/components/schemas/TemplateHost'
+        - type: object
+          required: [record]
+          properties:
+            record:
+              type: [string, 'null']
+              description: "the `host` provenance record's digest; null when nothing changed"
     Subject:
       type: object
       required: [subject, enrolled, source, storeEnrolled, roles]
@@ -3014,6 +3101,14 @@ paths:
                         id: { type: string }
                         active: { $ref: '#/components/schemas/LimitUse' }
                         idleLimitSeconds: { type: integer }
+                        narrowed:
+                          type: boolean
+                          enum: [true]
+                          description: |
+                            1.57.0, present only when an admin narrowed this host's limits
+                            (`PUT /v1/hosts/{host}/limits`): `active.limit` and `idleLimitSeconds`
+                            are then the narrowed values placement uses; `GET /v1/hosts` shows what
+                            the host reported beside them
                         disk:
                           type: object
                           required: [freeGb, floorGb]
@@ -4255,9 +4350,9 @@ paths:
       description: |
         Template lifecycle spec §8. Both profiles; any enrolled client. Its `record` is the
         provenance `policy` record every `check` cites; `digest` is the sha256 of the policy
-        itself. Until an admin sets one, the default policy applies, recorded on first use. Needs
+        itself. `rules` (1.54.0) says what each rule a profile can require means. Until an admin sets one, the default policy applies, recorded on first use. Needs
         SH_PROVENANCE_DIR.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       responses:
         '200':
           description: the policy
@@ -4282,7 +4377,10 @@ paths:
         (`exact.guestMb <= maxGuestMb`, `exact.vcpus <= maxVcpus`); one above is refused `400
         invalid_request` here, naming the profile and the field. A policy stored before these checks
         that has such a profile is still read and its quotas still written; a create on that profile
-        fails X15 (or, for an `exact` above a maximum, X15 or `envelope`).
+        fails X15 (or, for an `exact` above a maximum, X15 or `envelope`). Since 1.56.0 a quota's
+        `sandboxes` (the default's or an override's) above the deployment's
+        `SH_SANDBOX_MAX_PER_SUBJECT` is refused `400 invalid_request`, unless the stored policy
+        already holds that same value there (it reads as the cap).
         When it removes a gate record's sha256 from trustedGateRecords, the builds that become
         self-attested on a deployment-visible template make that template private on read; they
         are named as `narrowed` in the answer and in the `policy` record, so the narrowing is never
@@ -4303,7 +4401,7 @@ paths:
         and the answer is `409 policy_changed`, whose `digest` is the policy's now, so the client
         reads again. Without `expect`, the policy is stored as sent and replaces whatever was set
         meanwhile.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       parameters:
         - name: expect
           in: query
@@ -4338,7 +4436,7 @@ paths:
                             template: { type: string }
                             buildId: { type: string }
         '400':
-          description: '`invalid_request`: the policy or `expect` is malformed (a profile requiring X15 without `envelope.exact`, or with an `envelope.exact` above its maximums, included), or this deployment stores no templates'
+          description: "`invalid_request`: the policy or `expect` is malformed (a profile requiring X15 without `envelope.exact`, or with an `envelope.exact` above its maximums, or a quota `sandboxes` above the deployment's per-user cap, included), or this deployment stores no templates"
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4362,6 +4460,89 @@ paths:
                     required: [digest]
                     properties:
                       digest: { type: string, description: the policy's digest now }
+  /v1/policy/dry-run:
+    post:
+      operationId: dryRunPolicy
+      summary: Check a template policy write without making it (an admin); no policy stored (1.55.0)
+      description: |
+        PUT /v1/policy's dry run (#1206): the same body and `expect`, the same checks in the same
+        order (the admin role, validation, `expect`'s form, the compare-and-set, the live-sandbox
+        caps within the deployment's (1.56.0), the widening check and the system-wide trust
+        check), and the same refusal, status, code and message, as that PUT would answer now. No policy is stored or changed and no audit entry is added; on a
+        deployment that has never stored a policy, the first read records the default policy, as
+        GET /v1/policy does.
+        Its answer is what the PUT would produce: the policy, the `digest` it would store it
+        under, and `narrowed`, the builds a trust removal would make private. The PUT may still be
+        refused if the policy or a template changes in between; with `expect`, a policy change
+        is `409 policy_changed`, nothing written.
+        A control plane before 1.55.0 has no such route and answers `404 not_found`, before
+        authentication; a client falls back to its own preview there. The dry run is a route of
+        its own rather than a query on the PUT because a control plane ignores a query it does not
+        know: given one, an older control plane would write.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      parameters:
+        - name: expect
+          in: query
+          required: false
+          description: >-
+            As PUT /v1/policy's: the policy digest the client read (`sha256:` and 64 lowercase hex
+            digits); another form is `400 invalid_request`. If the policy's digest is not that
+            value now, `409 policy_changed`.
+          schema: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Policy' }
+      responses:
+        '200':
+          description: >-
+            the write would be made: the policy as it would be set, its digest, and `narrowed`
+            when a trust removal would narrow templates. No `record`: none is made
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dryRun, policy, digest]
+                properties:
+                  dryRun: { type: boolean, enum: [true] }
+                  policy: { $ref: '#/components/schemas/Policy' }
+                  digest:
+                    type: string
+                    description: the digest PUT /v1/policy would answer for this policy
+                  narrowed:
+                    type: array
+                    items:
+                      type: object
+                      required: [template, buildId]
+                      properties:
+                        template: { type: string }
+                        buildId: { type: string }
+        '400':
+          description: '`invalid_request`: as PUT /v1/policy would refuse it (the policy or `expect` malformed), or this deployment stores no templates'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`forbidden` (not an admin, or a widening by an admin not named in SH_ADMIN_SUBJECTS) or `not_enrolled`, as PUT /v1/policy would refuse it'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: >-
+            As PUT /v1/policy would refuse it: `policy_changed` (`expect` is not the policy's
+            digest now; the body's `digest` is the policy's now) or `system_wide` (the trust
+            removal would make a system-wide template self-attested; `templates` names them)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/Error' }
+                  - type: object
+                    required: [digest]
+                    properties:
+                      digest: { type: string, description: the policy's digest now }
   /v1/quota:
     get:
       operationId: getQuota
@@ -4372,12 +4553,14 @@ paths:
         default) and its use: templates owned (with a build registered or on its
         way there), builds queued, building or probing, builds the caller holds a live activation
         lease on (§6.3), and template ids owned in any status (`owned`). On the sandbox profile,
-        `sandboxes` is the sandbox service's per-subject cap on live sandboxes (`SH_SANDBOX_MAX_PER_SUBJECT`) and
-        the caller's live ones; absent elsewhere. `memory` (1.45.0, self-serve templates design
+        `sandboxes` is the caller's cap on live sandboxes and its live ones; absent elsewhere. Since
+        1.56.0 the cap is the caller's quota `sandboxes`, else the default quota's, else the
+        deployment's `SH_SANDBOX_MAX_PER_SUBJECT`, and never above that setting; `source` says
+        which. `memory` (1.45.0, self-serve templates design
         §5.2) is the caller's memory allowance and the builds of its personal templates charged to
         it, whoever uses them; null when no allowance rule applies (worker tokens off and no
         `memoryMib` set). Needs SH_PROVENANCE_DIR.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       responses:
         '200':
           description: limits and use
@@ -4402,7 +4585,18 @@ paths:
                   buildsQueued: { $ref: '#/components/schemas/LimitUse' }
                   active: { $ref: '#/components/schemas/LimitUse' }
                   owned: { $ref: '#/components/schemas/LimitUse' }
-                  sandboxes: { $ref: '#/components/schemas/LimitUse' }
+                  sandboxes:
+                    allOf:
+                      - $ref: '#/components/schemas/LimitUse'
+                      - type: object
+                        properties:
+                          source:
+                            type: string
+                            enum: [subject, default, settings]
+                            description: |
+                              1.56.0: the subject's override sets the cap (`sandboxes`), or the
+                              default quota does; `settings`: neither does, or the one set is above
+                              `SH_SANDBOX_MAX_PER_SUBJECT`, so that setting applies
                   memory:
                     description: |
                       1.45.0: the caller's memory allowance (`memoryMib`) and its use; null when no
@@ -4459,7 +4653,11 @@ paths:
         "set by your operator"):
         - With a template store (SH_PROVENANCE_DIR): `quota.templates`, `quota.buildsQueued`,
           `quota.active`, `quota.owned` (each `{limit, used}`, as `GET /v1/quota` computes them) and
-          `quota.memoryMib` (`GET /v1/quota`'s `memory`, null when no allowance rule applies); then,
+          `quota.memoryMib` (`GET /v1/quota`'s `memory`, null when no allowance rule applies), and
+          on the sandbox profile (1.56.0) `quota.sandboxes` (`{limit, used}`: the live-sandbox cap
+          a create enforces, as `GET /v1/quota`'s `sandboxes`; `source` `policy:quotaBySubject`,
+          `policy:quota`, or the deployment setting, `env:SH_SANDBOX_MAX_PER_SUBJECT` or
+          `default`); then,
           from the policy as stored, `policy.maintenance`, `policy.defaultProfile` (the profile a
           create without one is checked under), `policy.allowedRegistries`,
           `policy.allowedRepositories`, and one `policy.profiles.<name>` per profile a create may
@@ -4470,8 +4668,8 @@ paths:
         - On the sandbox profile: the limits a `POST /v1/sandboxes` is checked against,
           `sandbox.modesAllowed` (`per-exec` always), `sandbox.idleCeilingS`,
           `sandbox.cacheDropCeilingS`, `sandbox.lifetimeS` (the default idle lifetime),
-          `sandbox.maxLifetimeS`, `sandbox.maxPerSubject` (`{limit, used}`: the caller's live
-          sandboxes), `sandbox.maxConcurrentCreates` (per replica), `egress.credentials`
+          `sandbox.maxLifetimeS`, `sandbox.maxPerSubject` (`{limit, used}`: the deployment's per-user
+          cap, the most `quota.sandboxes` may be, and the caller's live sandboxes), `sandbox.maxConcurrentCreates` (per replica), `egress.credentials`
           (whether user-scoped egress credentials are on) and `egress.byHost` (per template host
           reporting now, the hosts `GET /v1/templates`' `hosts` block lists, whether it runs an
           egress proxy; never another host id, nor an allowlist, workers or a bearer).
@@ -4543,19 +4741,22 @@ paths:
         (`github:<numeric id>` or `oidc:<provider sub>`, an override; since 1.49.0 also a test user,
         `test:1` to `test:<SH_TEST_USERS>`, on a deployment with test users); a body of `null` removes a
         subject's override, returning it to the default (the default itself is never removed). A
-        quota holds `templates`, `buildsQueued` and `active`, and optionally `owned` and
-        `memoryMib` (1.45.0): another key is refused, so nothing else is kept in the policy. Since
-        1.45.0 a body names any non-empty subset of the five (an empty object is
+        quota holds `templates`, `buildsQueued` and `active`, and optionally `owned`,
+        `memoryMib` (1.45.0) and `sandboxes` (1.56.0): another key is refused, so nothing else is
+        kept in the policy. Since 1.45.0 a body names any non-empty subset of them (an empty object is
         `400 invalid_request`): `templates`, `buildsQueued` or `active` left out keeps the target
-        override's value, or, for a subject with no override yet, the default's; `owned` or
-        `memoryMib` left out keeps the target's own, so a new override does not copy the
+        override's value, or, for a subject with no override yet, the default's; `owned`,
+        `memoryMib` or `sandboxes` left out keeps the target's own, so a new override does not copy the
         default's and goes on falling back to it. An override without one has the default's.
-        There is no way to remove only `owned` or `memoryMib` from an override: remove the
+        `sandboxes` above the deployment's `SH_SANDBOX_MAX_PER_SUBJECT` is refused
+        (`400 invalid_request`), here and in `PUT /v1/policy`; a value already stored above a
+        cap lowered since is kept as stored, reads as the cap, and does not block other writes.
+        There is no way to remove only `owned`, `memoryMib` or `sandboxes` from an override: remove the
         override (`null`) and set it again. Each change is a policy change: a new `policy` record (the whole policy, `quotaBySubject`
         in it) naming the admin, whose digest is answered, so the chain shows who set which quota
         when. Enforced at once, on the next create, queued build and activation. Needs
         SH_PROVENANCE_DIR.
-      security: [{ sessionToken: [] }]
+      security: [{ sessionToken: [] }, { installerToken: [] }]
       parameters:
         - { name: subject, in: path, required: true, schema: { type: string } }
         - name: expect
@@ -4566,9 +4767,9 @@ paths:
             a subject with no override), percent-encoded as a query value, e.g.
             `?expect=%7B%22templates%22%3A3%2C%22buildsQueued%22%3A1%2C%22active%22%3A1%7D` or
             `?expect=null`. Key order and spacing do not matter; it is still the whole quota as
-            read (`templates`, `buildsQueued` and `active`, and `owned` and `memoryMib` when set),
-            not the body's subset; the counters are compared (an unset `owned` or `memoryMib`
-            matches only an unset one), and another key is refused (`400
+            read (`templates`, `buildsQueued` and `active`, and `owned`, `memoryMib` and
+            `sandboxes` when set), not the body's subset; the counters are compared (an unset
+            `owned`, `memoryMib` or `sandboxes` matches only an unset one), and another key is refused (`400
             invalid_request`), so a client sends the counters alone. The write is made only if the quota is that value now; else `409 quota_changed`, with
             nothing written.
           schema: { type: string }
@@ -4597,7 +4798,7 @@ paths:
                   policy: { type: string, description: the new policy's digest }
                   record: { type: string, description: the policy record written }
         '400':
-          description: '`invalid_request`: a bad target or quota (also one with a key beyond the five, or none of them), or this deployment stores no templates'
+          description: "`invalid_request`: a bad target or quota (also one with a key beyond the six, or none of them, or `sandboxes` above the deployment's per-user cap), or this deployment stores no templates"
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4959,9 +5160,31 @@ paths:
         `preempt` (1.48.0, §7.2) lists the idle personal workers this host is asked to stop to make
         room for a system-wide build that fits none of its holders, for memory headroom or for the
         active limit. See the `preempt` property for who is picked and what follows.
+
+        A long-poll read (1.54.0, #1281): with `wait`, the answer carries `version`, a digest of the
+        wanted state the agent acts on; with `since` equal to the current version too, the request
+        is held until the wanted state changes (an activate, a release, a retire, a preemption, or
+        a lease, idle grace or egress grace running out) or `wait` seconds pass, and is then answered
+        with the state and its version (the same version if nothing changed). The host stays
+        outbound-only: it holds one request instead of polling. Without `wait` the answer is as
+        before, at once and with no `version`, so an older agent is unaffected.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
+        - name: wait
+          in: query
+          required: false
+          description: |
+            1.54.0 (#1281): whole seconds the request may be held (0-25; a larger value is held to
+            25). With it the answer carries `version`. 0 answers at once.
+          schema: { type: integer, minimum: 0 }
+        - name: since
+          in: query
+          required: false
+          description: |
+            1.54.0 (#1281): a `version` an earlier answer carried. With `wait`, an answer is held
+            while the wanted state's version equals it. Needs `wait` (400 invalid_request without).
+          schema: { type: string, pattern: '^w1:[0-9a-f]{32}$' }
       responses:
         '200':
           description: the wanted state
@@ -4993,6 +5216,14 @@ paths:
                       ids of `run` with no lease, kept running in the grace. The agent never starts
                       one (a grace keeps a running worker) and counts those it runs in its summary.
                       Absent from a control plane before 1.13.0, or for a host with no grace.
+                  version:
+                    type: string
+                    pattern: '^w1:[0-9a-f]{32}$'
+                    description: |
+                      1.54.0 (#1281), only when the request names `wait`: a digest of `run`, `stop`,
+                      `remove`, `preempt`, `starting` and `graced` (not `egressSids`), for the next
+                      read's `since`. Absent from a control plane before 1.54.0: the agent then
+                      polls on its timer.
                   egressSids:
                     type: array
                     items: { type: string }
@@ -5247,6 +5478,125 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: '`unknown_build`: no registered, host-managed build has this worker'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/hosts:
+    get:
+      operationId: listTemplateHosts
+      summary: The template hosts, what each reported, and an admin's narrowing of its limits (an admin)
+      description: |
+        1.57.0 ([#1210](https://github.com/rossoctl/moca/issues/1210)). Any admin may read it: an admin's
+        API token or the installer bearer (the operator flavor, #1295). One entry
+        per host this control plane accepts (SH_TEMPLATE_HOSTS), per host that reported, and per host
+        with a narrowing, by id. `reported` is the limits of the host's last inventory to this replica,
+        whatever its age (`reportedAt`), null until it reports after a restart. `limits` is the
+        narrowing, null when none. `effective` is what placement, preemption and a lease's default
+        length use: each reported value lowered by the narrowing, never raised. A configured host that
+        never reported has `reportedAt`, `reported` and `effective` null. `configured: false`: a
+        narrowing left from a host since removed from SH_TEMPLATE_HOSTS, which applies to nothing
+        until the host is configured again; clear it with `DELETE`.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      responses:
+        '200':
+          description: the hosts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hosts]
+                properties:
+                  hosts: { type: array, items: { $ref: '#/components/schemas/TemplateHost' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/hosts/{host}/limits:
+    parameters:
+      - name: host
+        in: path
+        required: true
+        schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,30}$' }
+    put:
+      operationId: putHostLimits
+      summary: Narrow a template host's limits (an admin)
+      description: |
+        1.57.0 ([#1210](https://github.com/rossoctl/moca/issues/1210)). Sets the host's narrowing to
+        exactly the body: a key left out is not narrowed. The control plane places by the smaller of
+        the host's reported `activeLimit` and `activeLimit` here, gives a lease on the host a default
+        length of at most `idleLimitSeconds` (a host reporting none has 3600), and with
+        `autoInstall: false` offers the host no auto-install whatever its agent reports. A value above
+        the host's own changes nothing: the control plane only narrows. Nothing is sent to the host,
+        and running workers are not stopped: a lowered `activeLimit` takes no new placement past it,
+        and an idle-grace worker past it gives way. Takes effect at once, with no restart, and is kept
+        in the template store (`hosts.json`) across restarts. Each change writes a `host` record on
+        the `hosts` provenance stream and an audit line (`host_limits_set`); an unchanged narrowing
+        writes nothing and answers `record: null`. Any admin may narrow. Lifting (raising a value,
+        dropping a key, `autoInstall` no longer false) needs an admin named in the settings
+        (SH_ADMIN_SUBJECTS) or the installer bearer, which counts as one: an operator can lift a
+        narrowing with the identity provider down. An admin by an API grant can only narrow.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                activeLimit: { type: integer, minimum: 0, maximum: 10000 }
+                idleLimitSeconds: { type: integer, minimum: 60, maximum: 86400 }
+                autoInstall: { type: boolean, enum: [false] }
+      responses:
+        '200':
+          description: the host, with its narrowing
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TemplateHostChange' }
+        '400':
+          description: |
+            `invalid_request`: a malformed host id or body (an unknown key, a value out of range,
+            `autoInstall` other than false, no key at all), or no template store (SH_PROVENANCE_DIR unset)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin, or a lift by an admin not named in the settings'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`not_found`: the host is not in SH_TEMPLATE_HOSTS'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    delete:
+      operationId: deleteHostLimits
+      summary: Clear a template host's narrowing (a settings admin)
+      description: |
+        1.57.0. The host's own limits apply again, at once. A lift, so it needs an admin named in the
+        settings (SH_ADMIN_SUBJECTS) or the installer bearer. Writes a `host` record and an audit line
+        (`host_limits_cleared`); a host with no narrowing answers `record: null`. Also clears a
+        narrowing left from a host no longer configured.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      responses:
+        '200':
+          description: the host, with no narrowing
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TemplateHostChange' }
+        '400':
+          description: '`invalid_request`: a malformed host id, or no template store (SH_PROVENANCE_DIR unset)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin, or not an admin named in the settings'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -5792,6 +6142,8 @@ paths:
       description: |
         Idempotent: deleting a terminated sandbox answers 200 with how it ended. The caller's own;
         admins may delete any. The host janitor frees the workspace later (sandbox-service spec §8.3).
+        The owner's delete of an expired sandbox dismisses it: `reason` stays `expired` and
+        `dismissedAt` is set, once. An admin's delete of another user's expired sandbox does not.
       security: [{ sessionToken: [] }]
       parameters: [{ $ref: '#/components/parameters/sandboxId' }]
       responses:
@@ -5801,11 +6153,14 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [id, state, reason]
+                required: [id, state, reason, dismissedAt]
                 properties:
                   id: { type: string }
                   state: { type: string, enum: [terminated] }
                   reason: { type: string, enum: [deleted, expired] }
+                  dismissedAt:
+                    type: [integer, 'null']
+                    description: epoch seconds; as on `Sandbox`
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/NotEnrolled' }
         '404': { $ref: '#/components/responses/NotFound' }

@@ -8,94 +8,67 @@ sidebar_position: 2
 > declared Stable; interfaces and limits may change.
 
 For the operators of a sandbox-service deployment: the sandbox control plane, the relay and Redis in one
-namespace of a shared OpenShift cluster, and template workers plus the janitor on a KVM host. The
-install reference (every input and its rule) is [Install the sandbox service](install.md); users
-have [the user guide](../../sandbox/user-guide.md). The design is the sandbox service's design spec
+namespace of a shared OpenShift cluster, and template workers plus the janitor on a KVM host. To install
+one, see [Install the sandbox service](install.md); every input and its rule is in
+[Sandbox service settings](settings.md); users have [the user guide](../../sandbox/user-guide.md). The design is the sandbox service's design spec
 in the repository's `docs/specs/` (its §8 for operations).
 
-Throughout, `<env file>` is the operator's settings file outside the repository (README §1),
+Throughout, `<env file>` is the operator's settings file outside the repository
+([Install, step 1](install.md#1-write-the-env-file)),
 `<host>` a KVM host, `<checkout>` this repository on that host, and `<id>` a worker id. Keep
 `deploy/sbx/.generated/` between runs: `setup.sh` reads the bundles it last wrote there (it is
 gitignored).
 
+## Find your task
+
+| I want to…                                   | Section                                                                                                                                      |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| Check that everything is healthy             | [Status and the audit lines](#8-status-and-the-audit-lines), [Live smoke](#13-live-smoke)                                                    |
+| Let a user in, or remove one                 | [Adding or removing a user](#4-adding-or-removing-a-user)                                                                                    |
+| Add, update or remove a template             | [Adding, updating and removing a template](#5-adding-updating-and-removing-a-template), [Checking the templates](#14-checking-the-templates) |
+| Run self-serve templates                     | [The template host agent](#the-template-host-agent), [Offer templates to every user](offer-templates.md)                                     |
+| Upgrade                                      | [Upgrading](#2-upgrading), [Upgrades](../day-2/upgrades.md)                                                                                  |
+| Change the sandbox lifetime                  | [Changing the sandbox lifetime](#3-changing-the-sandbox-lifetime)                                                                            |
+| Rotate keys                                  | [The signing key](#6-rotating-the-signing-key), [the credential KEK](#rotating-the-credential-kek)                                           |
+| Change what guests may reach, or credentials | [Guest egress](#guest-egress)                                                                                                                |
+| Look into a user's problem                   | [Reproducing a member's issue](#reproducing-a-members-issue)                                                                                 |
+| Handle a host outage or a full disk          | [A KVM-host outage](#10-a-kvm-host-outage), [The disk filling up](#11-the-disk-filling-up)                                                   |
+| Tune the host                                | [Snapshot read-ahead](#snapshot-read-ahead), [The host sampler](#the-host-sampler), [Limits](#9-limits-operators-must-know)                  |
+| Export or verify provenance records          | [Provenance records](#provenance-records-export-verify-and-redact)                                                                           |
+| Uninstall                                    | [Uninstalling](#12-uninstalling)                                                                                                             |
+
+Checked on 2026-12-09 against a deployment at v0.12.0 with mocactl from main: §4's `admin subjects`
+commands, `status.sh` from both sides, the host agent's `--check`, the cluster and host queries of
+[Reproducing a member's issue](#reproducing-a-members-issue), and live smoke steps 8 and 9. Other
+sections were not re-run on that date.
+
 ## 1. Deploy from scratch
 
-1. **The namespace.** An existing namespace, dedicated to the sandbox service, where you have edit rights.
-2. **A GitHub OAuth app** of this deployment's own, with device flow enabled: its client id is
-   `SBX_GITHUB_CLIENT_ID`.
-3. **The snapshots.** On the KVM host, one golden snapshot per template, built with
-   `deploy/microvm/build-snapshot.sh --out /srv/sbx/snapshots/<image>`
-   ([MicroVM tier (P4)](../harness/microvm-tier.md) has the full command). Every curated template carries `bash`,
-   `git`, `tar` and `ripgrep`.
-   Build them with a `build-snapshot.sh` from P4.1 or later: an older snapshot has no guest egress
-   listener (see [Guest egress](#guest-egress)). The host also needs `/usr/local/bin/moca-egress`
-   (`CGO_ENABLED=0 go build -o /usr/local/bin/moca-egress ./remote-worker/cmd/moca-egress`); the
-   worker install refuses without it, unless you pass `--no-egress`. And the sandbox service's own worker binary,
-   `CGO_ENABLED=0 go build -o /usr/local/libexec/sbx/microvm-worker ./remote-worker/cmd/microvm-worker`
-   (`SBX_WORKER_BIN`): the install refuses without it, and never runs
-   `/usr/local/bin/microvm-worker`, which a P4 worker on the same host may run.
-4. **The cluster side.** Write `<env file>` (README §1 lists every input; the required ones are
-   `SBX_NAMESPACE`, `SBX_API_HOST`, `SBX_ATTACH_HOST`, `SBX_EXEC_HOST`, `SBX_IMAGE`, `SBX_WORKERS`,
-   `SBX_TEMPLATES_FILE`, `SBX_GITHUB_CLIENT_ID`, `SBX_ALLOWED_SUBJECTS` and `SBX_WORKSPACE_FS_GIB`),
-   then:
+Follow [Install the sandbox service](install.md): the env file, `setup.sh`, a snapshot and a worker
+per template, the janitor, and the checks. What a worker install does beyond those steps:
 
-   ```bash
-   deploy/sbx/setup.sh --env-file <env file>
-   ```
+- **Snapshots** must come from a `build-snapshot.sh` from P4.1 or later: an older snapshot has no
+  guest egress listener ([Guest egress](#guest-egress)). Every curated template carries `bash`,
+  `git`, `tar` and `ripgrep`.
+- **The guest RAM** (`SH_GUEST_RAM_MB`) is taken from the snapshot's `manifest.json`
+  (`guest_ram_mb`), never set by hand: a snapshot without it is refused. Without `--budget-mb` the
+  budget is 8192 MiB, or the one-session minimum when it is larger, and the install says which; an
+  explicit smaller budget is refused, naming the minimum.
+- **A template record.** When `<image>` was built by
+  `deploy/sbx/template-onboarding/template-build.sh`, its record
+  (`/srv/sbx/templates/<image>.json`) is wired into the worker env (`SH_TEMPLATE_RECORD`,
+  `SANDBOX_TEMPLATE`), so the worker checks the record against its snapshot at every start; a
+  record for another worker is refused before anything is written.
+- **Under a host agent**, install with `sudo SBX_WORKER_AT_BOOT=0 <checkout>/deploy/sbx/install-host.sh ...`:
+  the worker is started once but not enabled for boot, so a reboot leaves starting workers to the
+  agent's wanted state. The agent starts and stops only the workers of host-built builds: a worker
+  that serves only templates in `SBX_TEMPLATES_FILE` takes no lease and is never stopped, so the
+  attach wait still applies to it. Install a registered build's worker with `--no-wait`
+  ([Who installs a registered build's worker](#the-template-host-agent)).
 
-   It generates every token, key and certificate once and keeps them, applies the overlay, waits for
-   the rollouts, and writes one worker bundle per `SBX_WORKERS` id plus the janitor bundle under
-   `deploy/sbx/.generated/`.
-
-5. **Each worker,** on its KVM host:
-
-   ```bash
-   scp -r deploy/sbx/.generated/workers/<id> <host>:sbx-<id>
-   ssh <host> sudo <checkout>/deploy/sbx/install-host.sh sbx-<id> --snapshot <image> [--budget-mb N]
-   ssh <host> rm -r sbx-<id>
-   ```
-
-   It waits up to 120 s for the worker's attach to hold (`SBX_ATTACH_TIMEOUT`). The worker's guest
-   RAM (`SH_GUEST_RAM_MB`) is taken from the snapshot's `manifest.json` (`guest_ram_mb`), never set
-   by hand: a snapshot without it is refused. `--budget-mb` must hold at least one session,
-   (guest RAM + 32) × 3 + 1024 MiB at the unit's standby depth of 2: 13408 MiB for a 4096 MiB
-   guest. Without `--budget-mb` the budget is 8192 MiB, or that minimum when it is larger, and the
-   install says which; an explicit smaller budget is refused, naming the minimum. The worker runs
-   `SBX_WORKER_BIN` (default `/usr/local/libexec/sbx/microvm-worker`, [README](install.md#2-kvm-host-side)).
-   When `<image>` was built by `deploy/sbx/template-onboarding/template-build.sh`, its template record
-   (`/srv/sbx/templates/<image>.json`) is wired into the worker env (`SH_TEMPLATE_RECORD`,
-   `SANDBOX_TEMPLATE`), so the worker checks the record against its snapshot at every start; a record
-   for another worker is refused before anything is written.
-   On a host run by a host agent, run it as `sudo SBX_WORKER_AT_BOOT=0 <checkout>/deploy/sbx/install-host.sh ...`:
-   the worker is started once but not enabled for boot, so a reboot leaves starting workers to the
-   agent's wanted state instead of starting all of them.
-   The agent starts and stops only the workers of host-built builds (one no lease wants is
-   stopped): a worker that serves only templates in `SBX_TEMPLATES_FILE` takes no lease and is never
-   stopped, so the attach wait still applies to it. Install a registered build's worker with
-   `--no-wait` ([Who installs a registered build's worker](#the-template-host-agent)).
-
-6. **The janitor,** once per KVM host:
-
-   ```bash
-   scp -r deploy/sbx/.generated/janitor <host>:sbx-janitor
-   ssh <host> sudo <checkout>/deploy/sbx/install-host.sh --janitor sbx-janitor
-   ssh <host> rm -r sbx-janitor
-   ```
-
-7. **Check it** with [status](#8-status-and-the-audit-lines): every worker attached, the janitor
-   timer active, then log in as a user and run `mocactl sbx doctor` in a repository.
-
-**Which `mocactl` users install.** Since v0.7.0 the default channel, the latest release, carries
-`mocactl sbx`, as [the user guide](../../sandbox/how-to/set-up.md) says:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/rossoctl/moca/main/scripts/install-mocactl.sh | sh
-mocactl sbx --help    # what an sbx sandbox is, then: usage (the sandbox service):
-```
-
-A `mocactl` older than v0.7.0 has no `sbx`: its `mocactl sbx --help` prints the general
-`usage:` list, and a bare `mocactl sbx` says `unknown command "sbx"`. Such a user re-runs the
-install line above (or with `MOCACTL_VERSION=edge` for the newest build of `main`).
+**Which `mocactl` users install.** The default channel, the latest release, carries
+`mocactl sbx` ([Install, log in and bring a repository up](../../sandbox/how-to/set-up.md)). A
+`mocactl` older than v0.7.0 has no `sbx`: a bare `mocactl sbx` says `unknown command "sbx"`.
 
 The increments' inputs, for an older deployment: 1a had `SBX_CLIENTS` (static tokens; now refused)
 and no sandbox profile; 1b added the control-plane inputs (`SBX_API_HOST`, `SBX_GITHUB_CLIENT_ID`,
@@ -105,12 +78,12 @@ and no sandbox profile; 1b added the control-plane inputs (`SBX_API_HOST`, `SBX_
 ## 2. Upgrading
 
 **An image upgrade** (a new `SBX_IMAGE`): set it in `<env file>` and re-run `setup.sh`. A changed
-image rolls the control plane and the relay, and so does a change to what the relay reads (the
-token issuer, `SBX_MAX_INFLIGHT`, the signing keyset, the attach or exec certificate). Workers keep
-running, and reattach when the relay comes back; Execs running through the old relay pod end with it
-(the worker kills a dropped stream's Execs), so apply those when nothing long is running. Any other
-setting (templates, subjects, quotas, lifetimes) rolls the control plane alone, and running Execs
-carry on.
+image rolls the control plane and the relay, and so does a change to what both read (the token
+issuer, the signing keyset, the attach or exec certificate); `SBX_MAX_INFLIGHT`, which only the relay
+reads, rolls the relay alone. Workers keep running, and reattach when the relay comes back; Execs
+running through the old relay pod end with it (the worker kills a dropped stream's Execs), so apply
+those when nothing long is running. Any other setting (templates, subjects, quotas, lifetimes) rolls
+the control plane alone, and running Execs carry on.
 
 **Maintenance: stopping new work before a restart.** The policy's `maintenance` closes the window
 between reading 0 live sandboxes and restarting, in which a create lands. While it is set, a
@@ -118,7 +91,7 @@ between reading 0 live sandboxes and restarting, in which a create lands. While 
 create takes on first use) are refused `503 maintenance` with `Retry-After: 30`; Execs, deletes,
 lease releases and every read go on, so nothing already running is disturbed. It is a policy
 change like any other: admin-only, recorded, and set with the compare-and-set `PUT /v1/policy`
-of [§5](#5-adding-updating-and-removing-a-template):
+of [§5](#5-adding-updating-and-removing-a-template) (or `mocactl sbx policy apply`, there):
 
 ```bash
 # On: $CP and $HDR as in §5. Clearing it is the same with `maintenance: false`.
@@ -441,9 +414,11 @@ record). What an operator sets there:
   own templates only. A new image's default policy gains new profiles, but a stored policy does not:
   add them with one `PUT /v1/policy`, the whole policy as read plus the change (below).
 - **Images:** `allowedRegistries` (`<default>` is the KVM host's own `SBX_REGISTRY`) and, per
-  registry, `allowedRepositories`. Docker Hub is `docker.io`. **On a rollback to an image older than
-  the repository allowlist, take `docker.io` out of `allowedRegistries` first:** an older image
-  ignores `allowedRepositories`, so it would admit every Docker Hub repository.
+  registry, `allowedRepositories`. The default admits `<default>` and the popular public registries,
+  Docker Hub (`docker.io`) among them; a stored policy keeps what an admin wrote. **On a rollback to
+  an image older than the repository allowlist, take `docker.io` out of `allowedRegistries` first:**
+  an older image ignores `allowedRepositories`, so a fresh deployment — whose default now admits
+  `docker.io` — would admit every Docker Hub repository.
 - **Quotas:** `quota`, and `quotaBySubject` for an override.
 - **Maintenance:** `maintenance`, which refuses new sandboxes and activations
   ([§2](#2-upgrading)).
@@ -455,8 +430,20 @@ record). What an operator sets there:
 send it as a compare-and-set: `?expect=` the `digest` of the `GET /v1/policy` it was built from.
 If another admin changed anything since (a quota too), nothing is written and the answer is
 `409 policy_changed`: read the policy again, redo the change on it, and write with the new digest.
-A write without `expect` replaces whatever was set meanwhile. Quotas alone are simpler to set with
-`mocactl sbx templates quota`, which does the same. A profile whose `requires` lists X15 must set
+A write without `expect` replaces whatever was set meanwhile. `mocactl sbx policy apply` does the
+same from the CLI: save `mocactl sbx policy --json` to a file, edit its `policy`, and apply the
+file. It prints what changes, field by field, then the control plane's verdict on the write from
+its dry run (`POST /v1/policy/dry-run`, the same body and `?expect=`): the write's own checks,
+with no policy stored or changed and no audit entry (on a deployment that has never stored a
+policy, the first read records the default policy, as `GET /v1/policy` does). Either it would
+apply, with the digest the policy would be stored under and the builds a trust removal would make
+private, or it would be refused, with the control plane's message, the same as the write's (exit
+1, no policy stored, even with `--yes`). `--dry-run` stops after the verdict. It writes only with
+`--yes`, always with `?expect=` the file's digest, and the write is checked again when it is made.
+A control plane without the dry run (API before 1.55.0) answers it `404`: mocactl then prints the
+field-by-field changes alone, with a note, and the write is checked only when it is made. Quotas
+alone are simpler to set with `mocactl sbx templates quota`, which does the
+same. A profile whose `requires` lists X15 must set
 `envelope.exact` (the size X15 checks), and a profile's `envelope.exact` must fit within its
 maximums (`exact.guestMb` at most `maxGuestMb`, `exact.vcpus` at most `maxVcpus`): a write that
 breaks either is refused `400 invalid_request`, naming the profile (and, for `exact`, the field). A
@@ -467,7 +454,15 @@ maximums). The next policy write must fix that profile in the same body (the `40
 `exact`, lower it or raise the maximums, or drop X15 from `requires`.
 
 ```bash
-# CP: the control plane's URL; HDR: a 0600 file with one line,
+# With mocactl (logged in as an admin, `mocactl sbx login`):
+mocactl sbx policy --json > policy.json   # then make the change in policy.json's "policy"
+mocactl sbx policy apply --file policy.json --dry-run   # the changes and the control plane's verdict; no policy stored
+mocactl sbx policy apply --file policy.json             # the same, then how to write it
+mocactl sbx policy apply --file policy.json --yes       # the write; exit 1, nothing written, if refused or changed
+```
+
+```bash
+# Or with curl. CP: the control plane's URL; HDR: a 0600 file with one line,
 # "Authorization: Bearer <an admin's session token>" (never the token in argv).
 curl -fsS -H @"$HDR" "$CP/v1/policy" > policy.json
 digest="$(jq -r .digest policy.json)"
@@ -476,6 +471,10 @@ curl -sS -o put.json -w '%{http_code}\n' -X PUT -H @"$HDR" -H 'Content-Type: app
   --data @new-policy.json "$CP/v1/policy?expect=$digest"
 # 200: put.json is the policy as set (its new digest, its record, any `narrowed` builds).
 # 409 policy_changed: nothing written; put.json's `digest` is the policy's now. Read again, then write.
+# Its dry run, first if you like: the same body and expect, the same refusals, no policy stored.
+curl -sS -o dry.json -w '%{http_code}\n' -X POST -H @"$HDR" -H 'Content-Type: application/json' \
+  --data @new-policy.json "$CP/v1/policy/dry-run?expect=$digest"
+# 200: dry.json has the digest the PUT would store and any `narrowed` builds. 404: no dry run here.
 ```
 
 **Which policy writes need an admin named in the settings.** Any admin may narrow the policy and
@@ -493,6 +492,58 @@ from an API grant (`mocactl sbx admin subjects grant`); only an admin named in
 
 The check and the write are one locked step, so a write built from an older policy cannot restore
 trust a settings admin removed meanwhile.
+
+### Writing the policy at deploy time
+
+A settings admin logs in through the identity provider, so while GitHub or the OIDC provider is
+down nobody can widen the policy through the API. `setup.sh` is the deploy-time channel for it, as
+for every other setting: give it the policy as a file and re-run it with the cluster-admin
+kubeconfig, no login
+([#1133](https://github.com/rossoctl/moca/issues/1133)). It needs the template store
+(`SBX_TEMPLATE_STORE=1`, or `SBX_PROFILE=combined`).
+
+```bash
+mocactl sbx policy --json > policy.json   # or the policy you keep in your deployment repository
+# ... make the change in policy.json's "policy" (a bare policy is taken too) ...
+SBX_TEMPLATE_POLICY_FILE=policy.json deploy/sbx/setup.sh --env-file sbx.env
+```
+
+- **Before anything is applied** the file is refused unless it is one JSON object with a `schema`
+  string and a `profiles` object (the bare policy, or `mocactl sbx policy --json` output). Every
+  other check is the control plane's, at the write.
+- **At the end of the run** `setup.sh` reads the stored policy and its digest and prints what the
+  file changes, as a diff of the two (key-sorted JSON). A file equal to the stored policy writes
+  nothing. Otherwise it asks the control plane's dry run (`POST /v1/policy/dry-run`, the PUT's
+  checks with nothing stored) and prints its verdict with the diff: whether it admits the write,
+  and any builds a trust removal would make private. A write the dry run refuses is not tried, and
+  the run fails with its reason. A control plane before API 1.55.0 has no dry run: the run says so,
+  and the diff is the preview. Then it writes the file with `PUT /v1/policy?expect=<the digest read>`, the
+  validated compare-and-set an admin's write takes, and prints the new digest
+  (`template policy written: digest sha256:…`) and any builds a trust removal made private. A
+  refusal (`400` with the problems named, `409 policy_changed` if something wrote in between)
+  writes nothing and fails the run; everything else in the run is already applied. The diff can
+  include subject ids from `quotaBySubject`: don't paste the run's output into a public issue or
+  chat.
+- **The bearer.** The write authenticates with the installer token `SH_INSTALLER_TOKEN`, which
+  `setup.sh` already keeps in the Secret `moca-mu1` and which the policy routes take as a settings
+  admin, so it may widen ([Users, enrollment and roles](../../reference/users-and-roles.md)).
+  `setup.sh` reads it from `moca-mu1` and presents it over `kubectl exec` to the control plane's
+  own port, on stdin, never in a command line or the log, so no Route, CA or login is involved. The
+  policy input adds no credential and rolls nothing.
+- **Who wrote it.** The `policy` records of `setup.sh`'s writes name the subject `installer`, the
+  same subject as enrollment automation's writes with that token. `sbx-policy-applied` (below) is
+  what tells them apart: it holds the digest `setup.sh` wrote, who ran the run and when.
+- **An admin's change is never replaced unseen.** The digest `setup.sh` wrote is kept in the
+  ConfigMap `sbx-policy-applied` (`SH_POLICY_DIGEST`), with who ran the run
+  (`SH_POLICY_APPLIED_BY`, the kubeconfig's user from `kubectl auth whoami`, or `unknown`) and when
+  (`SH_POLICY_APPLIED_AT`, UTC). If the stored policy is not that one (an admin wrote the policy or
+  a quota through the API since), or `setup.sh` never wrote a policy to this store, the run prints
+  the diff and refuses to write; per-subject quota overrides (`quotaBySubject`) live in the policy,
+  so the diff shows any the file would drop. Fold the stored changes into the file and re-run, or
+  re-run with `SBX_ACK_POLICY=1` on the command line to make the file win. A new store (no
+  `moca-sbx-templates` claim before the run) holds the image's default, which the file replaces
+  with no acknowledgement.
+- **Unset**, `setup.sh` makes no policy call and creates nothing for it.
 
 **Trusting a gate record, and self-attested templates.** Trust comes from who submitted a gate
 record or from an admin's list, never from what the record says:
@@ -804,13 +855,18 @@ Service and its two NetworkPolicies in place, inert: nothing listens on 9445.
 
 `deploy/sbx/status.sh` is read-only. It reads the audit lines of the relay's current pod only, so
 right after the relay rolls (any `setup.sh` change that alters its settings or keys) the "last
-hour" figures cover less than an hour. From a machine with `kubectl` access to the namespace:
+hour" figures cover less than an hour. Its first line names the `kubectl` context and API server it
+is talking to, so a run against the wrong cluster is obvious. It exits 0 only when every check was
+read: a check that could not be is printed as `unavailable`, `unreadable`, `unreachable`, `unknown`
+or `missing`, and makes the run exit 1. Usage and settings errors exit 2. From a machine with
+`kubectl` access to the namespace:
 
 ```bash
 deploy/sbx/status.sh --env-file <env file>
 ```
 
 ```
+cluster: sbx-cluster (https://api.example.com:6443)
 token lifetime: 900 s
 workers attached: sbx_default sbx_py312
 workers not attached: none
@@ -986,8 +1042,9 @@ host janitor running (the host stopped), it stays open until one runs.
 **3. The control plane's, the relay's and the host's lines.** The control plane writes one
 `"event":"audit"` JSON line per decision to stdout (`packages/control-plane/src/handler-util.ts`,
 `auditBestEffort`), with `subject`, `decision` and, for a sandbox, `sandboxId` (`sandbox_created`,
-`sandbox_deleted`, `sandbox_mode_changed`, `sandbox_create_rolled_back`, among others). Those lines
-carry no time of their own, so read them with `--timestamps` (checked against the code):
+`sandbox_deleted`, `sandbox_dismissed`, `sandbox_mode_changed`, `sandbox_create_rolled_back`,
+among others). Those lines carry no time of their own, so read them with `--timestamps` (checked
+against the code):
 
 ```bash
 kubectl logs deployment/moca-control-plane -c control-plane -n "$NS" \
@@ -1147,7 +1204,13 @@ agent's sandbox instructions carry the rule there. The allowlist below is where 
   `::1`) and interface addresses: a sandbox can reach every service listening on the KVM host.
   Don't use it on a host that runs anything else, or where loopback services trust the local
   network. For trusted research rigs only; the startup log
-  says `allow-all mode` plainly, so a journal reader cannot miss it.
+  says `allow-all mode` plainly, so a journal reader cannot miss it. A bare
+  `MOCA_EGRESS_ALLOW=public` (#1279) is the middle ground: the allowlist is off -- every public
+  destination is reachable -- but the private-address refusal stays on, so loopback, private,
+  CGNAT and reserved space, and the host's own interface addresses are refused exactly as with a
+  list, and `MOCA_EGRESS_PERMIT_CIDRS` still punches a chosen internal prefix through. Use it for
+  a research rig that wants unrestricted internet egress without exposing the rig (sshd, postfix,
+  any loopback service) to its sandboxes; the startup log says `allow-public mode`.
 - **Another install's `moca-egress.service`.** A host that also runs `deploy/microvm`'s P6 worker
   already has one. If `/etc/systemd/system/moca-egress.service` exists and `/etc/sbx/manifest` has no
   `egress unit` line for it, `install-host.sh` logs
@@ -1220,6 +1283,14 @@ Paths are logged without query, fragment or userinfo, and an injected credential
   Without a mark, the restart re-sends this boot's entries, which the control plane stores twice; the
   agent says so in an error line (`no position mark`). Entries of an earlier boot that the old cursor
   had not reached are not read.
+- **A journal read never stalls the run.** Each read (the cursor check and the batches) runs with
+  SIGPIPE at its default (the units set `IgnoreSIGPIPE=no`, and the agent resets it for journalctl
+  with `env --default-signal=PIPE`, GNU coreutils 8.31+, where `env` has it), so journalctl ends when
+  the agent has its batch, and is bounded by `SBX_AGENT_JOURNAL_TIMEOUT_S` (1-3600 s, default 60). A
+  read stopped at the bound is an error line (`the journal read was stopped …`), never the run's end,
+  and never makes the cursor stale: a full batch is used, a short one is read again next run; a
+  cursor check stopped before it named the entry keeps the cursor and skips the step this run.
+  `--check` says which of the two safeguards this host has.
 - **What is kept:** each event with its fields and values as the proxy wrote them (the agent decodes and
   re-encodes each one, so the bytes may differ, and the control plane stores its own canonical line), for as long as the sandbox record
   (`SBX_RETENTION_DAYS`). A log holds at most 10,000 events (`EGRESS_LOG_CAP`) and 4 MiB of stored lines
@@ -1514,7 +1585,7 @@ sudo <checkout>/deploy/sbx/install-host.sh --uninstall-janitor
 They remove exactly what the installs recorded in `/etc/sbx/manifest`; the last worker's uninstall
 also removes the shared `sbx-worker@.service`, `sbx-reap-vms.sh` and `sbx.slice`, the host sampler
 ([The host sampler](#the-host-sampler)), and the `moca-egress.service` it
-installed ([Guest egress](#guest-egress)). Workspace data under `/srv/sbx/workspaces/<id>` and its jail `/srv/sbx/jail/j<12 hex of the id>` (the uninstall names it) is left; remove it by hand.
+installed ([Guest egress](#guest-egress)). Before removing them it stops any template build still running on the host (an active `sbx-build-<pid>.scope`), so an in-flight build ends there. Workspace data under `/srv/sbx/workspaces/<id>` and its jail `/srv/sbx/jail/j<12 hex of the id>` (the uninstall names it) is left; remove it by hand.
 
 In the cluster, delete what `setup.sh` applied, then its Secrets and ConfigMaps:
 
@@ -1760,6 +1831,17 @@ result; then it starts and stops installed workers by the host's wanted state, a
 retired builds it is told to (worker and snapshot). The control plane
 registers or rejects each built build by policy; nobody approves it.
 
+**The store's claim and multi-zone clusters.** With egress credentials on (or
+`SBX_PROFILE=combined`), turning the store on adds a second block claim to the control plane (the
+credential PVC beside `moca-sbx-templates`), and both must attach to the same node. An `Immediate`
+block class provisions each claim in a fixed zone, so on a multi-zone cluster the second claim can
+never attach (`FailedAttachVolume ... different zone than the vsi`). Put the store's claim on a `WaitForFirstConsumer` class with
+`SBX_TEMPLATE_STORAGE_CLASS` (for example `ibmc-vpc-block-metro-10iops-tier` on VPC);
+`SBX_STORAGE_CLASS` keeps the other claims on their existing class, so nothing has to be migrated.
+`setup.sh` warns when the store's class binds immediately. A VPC VSI also caps at 12 secondary
+volumes: if the node the control plane lands on is full, pin the Deployment to a zone-mate with
+slots (a `nodeSelector`, documented in `sbx:upgrade`'s skill notes) or free volumes first.
+
 **Setting a host up (#1143).** On the control plane, run `setup.sh` with
 `SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='<host id> ...'`. Copy the host's bundle,
 `deploy/sbx/.generated/host-agent/<host id>/`, to the host, then run the installer from a moca checkout
@@ -1830,7 +1912,8 @@ What the installer sets up, item by item, for reference or a manual install:
   below), `SBX_START_CONCURRENCY`, `SBX_START_WINDOW_S`, `SBX_IDLE_GRACE_S` (see "Cold-start
   pacing" below), `SBX_REGISTRY`, `SBX_AGENT_REPORT_REGISTRY` (see "The registry hash" below),
   `SBX_AGENT_PREEMPT` (see [Priority and preemption](#priority-and-preemption)),
-  `SBX_AGENT_RENEW` (see [Template auto-install](#template-auto-install-the-agent-installs-the-workers))), the token alone in `/etc/sbx/host-agent.token` (0600, root),
+  `SBX_AGENT_RENEW` (see [Template auto-install](#template-auto-install-the-agent-installs-the-workers)),
+  `SBX_AGENT_WANTED_WAIT_S` and `SBX_AGENT_WANTED_LOOP_S` (the long-poll wanted read, below)), the token alone in `/etc/sbx/host-agent.token` (0600, root),
   the script at `/usr/local/libexec/sbx-host-agent.sh`, and in `/etc/systemd/system`
   `sbx-host-agent.service` with its timer (every 2 minutes) and `sbx-host-agent-wanted.service`
   with its timer (every 15 s, the wanted state alone); then `systemctl daemon-reload` and
@@ -1862,8 +1945,9 @@ later run, and `"graced":<n>` when the idle grace keeps any.
 **Nothing that names where an image lives leaves the host.** A failed build's reason and its
 uploaded log are redacted (`SBX_REGISTRY` exactly, then URLs, registry hosts, IP addresses and
 12-digit account ids); the full log stays on the host in `/srv/sbx/agent-logs/` (0700). The reason
-leads with a code a client can branch on: `pull_failed`, `probe_failed`, `disk_floor`,
-`spec_refused`, `build_failed`, or `leak_refused` (step `report`): the template record or manifest,
+leads with a code a client can branch on: `image_refused` (step `image`: the light image check,
+run on every build, refused the image, e.g. its `/etc/hosts` is a symlink; a missing `localhost` line only warns),
+`pull_failed`, `probe_failed`, `disk_floor`, `spec_refused`, `build_failed`, or `leak_refused` (step `report`): the template record or manifest,
 which go byte for byte, names `SBX_REGISTRY`, so the build is reported failed and neither is sent.
 Name the image in the spec without its registry; `SBX_REGISTRY` supplies it at the pull. A build
 the agent claimed but cannot carry on with is reported failed `agent_error`, with the agent's own
@@ -1903,7 +1987,32 @@ attached record, never these reports; a refusal's `code` can say why a build pla
 `unavailable` (below). A worker with a live sandbox is never in `stop`: it drains
 first. (Preemption may stop one, only while it runs no command and holds no lease-mode VM, and its
 sandboxes keep their workspaces: [Priority and preemption](#priority-and-preemption).) A lock (`/srv/sbx/.activation.lock`) keeps the two units from starting or stopping workers at
-once; the one without it skips, saying so. A host whose last inventory is over 6 minutes old (three
+once; the one without it skips, saying so.
+
+**The long-poll wanted read (#1281).** On the 15 s timer an activation waits for the next run, up
+to a full interval. With `SBX_AGENT_WANTED_WAIT_S` (1-25; default 0, the timer only) in
+`/etc/sbx/host-agent.env`, a `--wanted-only` run keeps going after it applies the state: it sends a
+held read (`GET /v1/hosts/<id>/wanted?wait=<N>&since=<version>`) that the control plane answers as
+soon as the wanted state changes (an activate, a release, a retire, a preemption, a lease or grace
+running out) or after N seconds, then reports its inventory and applies the state again, read under
+the lock as before, so a build poll is never locked out by a held request. The N seconds count from
+the request's arrival, the control plane's reads included: it starts no re-read the time left cannot
+cover, so the answer comes within N seconds however long a read takes under load (#1315). Each held
+read logs one line with its start, length and outcome
+(`{"agent":"wanted-round","start":…,"after":…,"outcome":"answer"|"time-up"|"failed","status":…}`),
+and a `504` one error line naming the Route's (or a proxy's) timeout, likely below the hold, and
+`SBX_AGENT_WANTED_WAIT_S`. The run does so for `SBX_AGENT_WANTED_LOOP_S` (30-240, default 210),
+then exits, and the timer starts the next run. A
+control plane that sends no `version` (before API 1.54.0), or a held read that fails, ends the loop:
+the timer takes over, as without the setting. It applies at most once a second, however the
+answers come, and logs each loop's start and end (`{"agent":"wanted-loop","event":"start"|"end",…}`),
+so an activation that lands between two runs, in the timer's gap, can be told from one the loop
+applied. The host still listens on nothing. `--check` says which mode the host runs. The
+control-plane Route's timeout (45s, `haproxy.router.openshift.io/timeout`), like any proxy's on the
+way, must exceed the hold plus the reads, and stay below the agent's curl `--max-time 60` (#1315):
+a held read the router cuts first is a `504`, and the loop falls back to the timer.
+
+A host whose last inventory is over 6 minutes old (three
 build polls) is left out of placement and of `GET /v1/templates`' hosts until it reports again, so
 a stopped or removed agent takes no new placement and no slot. Size the limits:
 
@@ -1921,6 +2030,37 @@ a stopped or removed agent takes no new placement and no slot. Size the limits:
   the hosts' that hold the build, clamped to 60-86400 s; else 3600 s). A lease is renewed by activating again.
 - The policy's `quota.active` caps the builds one subject holds a lease on at once
   (`429 quota_exceeded`, `quota: active`); `GET /v1/quota` shows the use.
+
+**Narrowing a host's limits without a login on it**
+([#1210](https://github.com/rossoctl/moca/issues/1210)): an admin may lower a host's
+`SBX_ACTIVE_LIMIT` and `SBX_IDLE_LIMIT_S`, and turn its auto-install off, from the control plane,
+for example during an incident. The control plane places by the smaller of the host's value and
+the admin's, so this can only narrow: a value above the host's own changes nothing, and
+`autoInstall` takes `false` only. Nothing is sent to the host and nothing on it changes; running
+workers keep running (a lowered limit takes no new placement past it). It applies at once and is
+kept in the template store (`hosts.json` beside `policy.json`) across restarts, so it needs
+`SH_PROVENANCE_DIR`. Any admin may narrow; lifting a narrowing (raising it, or clearing it) needs an
+admin named in `SBX_ADMIN_SUBJECTS` or the installer token, which the routes accept as they do on
+`/v1/policy` and `/v1/quota`: a narrowing set during an incident can be lifted with the identity
+provider down.
+
+```bash
+# CP and HDR as in §5. What each host reported, its narrowing, and what placement uses:
+curl -sS -H @"$HDR" "$CP/v1/hosts"
+# At most one worker and 10-minute default leases on kvm-1; no auto-install there:
+curl -sS -H @"$HDR" -X PUT -H 'Content-Type: application/json' \
+  -d '{"activeLimit": 1, "idleLimitSeconds": 600, "autoInstall": false}' "$CP/v1/hosts/kvm-1/limits"
+# The host's own limits again (a settings admin):
+curl -sS -H @"$HDR" -X DELETE "$CP/v1/hosts/kvm-1/limits"
+```
+
+A `PUT` sets the whole narrowing as sent: a key left out is not narrowed. `mocactl sbx hosts`
+marks a narrowed host and shows the narrowed values; `mocactl sbx admin settings` keeps
+`host.<id>.activeLimit` as the host reported it and adds `host.<id>.limits`. Each change is a `host`
+record on the `hosts` provenance stream and an audit line (`host_limits_set`,
+`host_limits_cleared`). A control plane rolled back to a version before this one ignores
+`hosts.json`: placement then uses each host's own limits again, and the file stays for a later
+upgrade.
 
 A refused activation keeps no lease: `409 template_unavailable` (no registered build, no host
 that reports holds it, or `reason: memfile_mismatch`) or `409 no_active_slot` with `Retry-After`
@@ -2311,7 +2451,7 @@ first, and idle personal workers give way to them
 With `SBX_TEMPLATE_AUTO_INSTALL=1`, a registered store build's worker is installed by the host that
 built it, with nobody touching the deployment
 ([self-serve templates design](../../specs/2026-12-04-self-serve-templates-without-an-operator-design.md)
-§4, §8). A new deployment sets it from the start ([the install reference](install.md#self-serve-templates-the-template-store-and-auto-install));
+§4, §8). A new deployment sets it from the start ([the settings reference](settings.md#self-serve-templates-the-template-store-and-auto-install));
 an existing one turns it on in the order of
 [the upgrade notes](../day-2/upgrades.md#upgrade-notes). It is opt-in: re-running `setup.sh` never
 turns it on, because it also turns template creation off for every user without a memory allowance
@@ -2594,6 +2734,7 @@ whole seconds, and `subject` is who wrote it: a subject, `policy` (an automatic 
 | `sandbox`                    | a sandbox's create and end (deleted, or expired by the janitor); its egress events arriving after the end                                 |
 | `session`                    | a pinned Moca Pi session's create and delete                                                                                              |
 | `member`, `role`             | enrollment and admin-role changes, on the `members` stream                                                                                |
+| `host`                       | an admin's narrowing of a host's limits set, changed or cleared (`{host, limits, before}`), on the `hosts` stream                         |
 
 The kind `use` is defined, but nothing writes it yet.
 

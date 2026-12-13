@@ -29,12 +29,22 @@ What a template, a build and a tag are is in
   mocactl sbx policy
   ```
 
-  The `Images` section lists them. `without a registry host` is your operator's own registry: an
-  image written with no registry host (`team/image@sha256:…`) is pulled from it, so write an image
-  of theirs that way — `ghcr.io/team/image@sha256:…` goes in the spec as `team/image@sha256:…`
-  (write the host out and the server drops it, or tells you to). Write a Docker Hub
-  image with its host, `docker.io/library/python@sha256:…`. Only listed registries are accepted
-  (rule `registry`).
+  The `Images` section lists them. `without a registry host` is your operator's own registry
+  (`SBX_REGISTRY`; when that is unset, the host's short-name default, Docker Hub): only an image
+  that actually lives there may be written with no host (`team/image@sha256:…`), and the server
+  stores it host-less. An image from any other registry must keep its host, and the policy must
+  list that host: `ghcr.io/team/image@sha256:…` is the same create as `team/image@sha256:…` only
+  when the operator's own registry is `ghcr.io`. The default policy lists the common public
+  registries (`docker.io`, `ghcr.io`, `quay.io`, `mcr.microsoft.com`, `gcr.io`, `registry.k8s.io`,
+  `public.ecr.aws`, `registry.access.redhat.com`, `icr.io` and `cgr.dev`). A deployment set up
+  before that default, or whose admin narrowed the list, may list fewer: an image from a registry
+  it does not list is refused (rule `registry`) until an admin adds the registry to
+  `allowedRegistries`. On a deployment whose own registry is not Docker Hub, write a Docker Hub
+  image with its host, `docker.io/library/python@sha256:…`; on a Docker-Hub-backed deployment,
+  `library/python@sha256:…` is the Docker Hub image and is admitted as `<default>`. Only listed
+  registries are accepted. If a `registry` refusal suggests writing the
+  image without its host, follow it only when the image is in the operator's own registry: for any
+  other registry the host-less form names a different image.
   A registry may also admit only some repositories (rule `registry.repository`); ask an admin if
   yours is not among them.
 
@@ -45,8 +55,19 @@ What a template, a build and a tag are is in
   ```
 
   A new template needs a free `templates` slot and a free `buildsQueued` slot. Activating it later
-  takes an `active` slot. The defaults are in the
+  is charged to your memory allowance (next), or, on a deployment where none applies, takes an
+  `active` slot. The defaults are in the
   [Template API's quota table](../reference/templates-api.md#quotas).
+
+- **A memory allowance**, which an admin gives you. `mocactl sbx quota` shows it as
+  `memory U of L MiB (source)`. Each active build of your templates is charged its `guest_ram_mb`
+  plus 128 MiB, so activating the example on this page needs 4224 MiB free in your allowance (for
+  your first, an allowance of at least 4224 MiB). With less free, the build registers, but its
+  activation is refused `429 quota_exceeded` (`quota: memory`); a build already charged is never
+  refused. At an allowance of 0 (`U of 0 MiB`) the create itself is refused
+  `403 templates_not_enabled`: ask an admin for one
+  ([Your memory allowance](templates.md#your-memory-allowance)). With no `memory` line, no
+  allowance applies on your deployment (or its control plane predates allowances).
 
 - **An operator, once per build, unless your deployment has template auto-install.** With
   auto-install on, the host that built your template installs its worker the first time it is
@@ -82,12 +103,15 @@ A sandbox's VM boots your image's root filesystem, read-only, with no container 
 published images need a small layer on top first. Check:
 
 - [ ] **`/etc/hosts` maps `localhost`.** A container runtime writes this file when a container
-      starts, so an image often ships an empty one, and nothing in the guest writes it.
+      starts, so an image often ships an empty one, and nothing in the guest writes it. Every
+      build checks it, whatever the profile: a missing file, or no `127.0.0.1 localhost` or
+      `::1 localhost` line, warns in the build log; a symlinked `/etc/hosts` fails the build with
+      `image_refused`.
 - [ ] **The guest agent's tools are there:** `bash`, `ls`, `cat`, `base64` and `file`. Slim images
       often lack `file`.
 - [ ] **Every tool your spec's `tools` lists is there.** The build refuses an image missing one.
-- [ ] **`ca-certificates` is installed** if the template will use egress (`egress: true`), so HTTPS
-      works.
+- [ ] **`ca-certificates` is installed.** The example below uses egress (`egress: true`), and HTTPS
+      clients in the guest need the system trust store.
 - [ ] **Every tool runs from the guest's fixed `PATH`** ([below](#what-your-image-gets-in-the-guest)):
       an `ENV PATH` in the image is not applied. Put a tool under `/opt` there with a relative link
       (`ln -s ../../../opt/foo/bin/foo /usr/local/bin/foo`) or a small wrapper script: an absolute
@@ -164,7 +188,7 @@ Save this as `my-python.json`, with your image and its digest in `image`:
   "image": "registry.example.com/me/python-moca-min@sha256:<64 hex>",
   "guest_ram_mb": 4096,
   "vcpus": 2,
-  "egress": false,
+  "egress": true,
   "seed": "",
   "probe": {
     "cmd": "python3 -c 'import sys; print(sys.version_info[:2])'",
@@ -186,8 +210,9 @@ Field by field:
   within your profile's limits. They are fixed in the build.
 - **`workspace_mb`** (optional): the size of the sandbox's `/workspace` in MiB, 256 to 65536 and
   within your profile's limit (default 2048). It is fixed in the build too.
-- **`egress`**: `false` gives the sandbox no network at all. `true` gives it the KVM host's
-  allowlisted egress.
+- **`egress`**: `true` (the example's setting) gives the sandbox the KVM host's allowlisted egress:
+  the hosts the operator allows, not the open internet. It needs `ca-certificates` in the image.
+  `false` gives the sandbox no network at all.
 - **`seed`**: a bash command that fills a new sandbox's empty `/workspace` (a `git clone`, say), or
   `""` for none.
 - **`probe`**: the build's own check, run in a microVM restored from the new snapshot, after the
@@ -293,13 +318,24 @@ host installs the new build's worker. The retired build serves nothing until the
 Or ask an admin to install the old build's worker.
 
 When you are done, release the lease (`mocactl sbx templates deactivate my-python`), and delete
-the sandbox (`mocactl sbx rm <sandbox id>`).
+the sandbox (`mocactl sbx rm <sandbox id>`). To remove the template for good, retire it once no
+sandbox runs on it and no active session is pinned to it (else `409 build_in_use`):
 
-**A long job runs in steps.** Each command runs for at most the sandbox token's lifetime minus
-60 s (14 minutes by default, 59 minutes at most), and in the default `per-exec` mode only
-`/workspace` is kept from one command to the next: no process, nor any file elsewhere. Run a
-longer job as steps that save their progress under `/workspace`
-([Long jobs](work-with-a-sandbox.md#long-jobs)).
+```bash
+mocactl sbx templates retire my-python --wait
+```
+
+Its host stops the worker at its next poll, which frees your memory allowance, and removes the
+worker and its snapshot once 10 minutes have passed since the build's last sandbox ended;
+`--wait` returns then (it waits up to 900 s by default).
+
+**A long job runs as a tracked process, or in steps.** Each command runs for at most the sandbox
+token's lifetime minus 60 s (14 minutes by default, 59 minutes at most), and in the default
+`per-exec` mode only `/workspace` is kept from one command to the next: no process, nor any file
+elsewhere. A sandbox switched to `lease+processes` runs a job started with `mocactl sbx proc start`
+past its command, for up to 4 hours plus the grace by default; in `per-exec`, run it as steps that
+save their progress under `/workspace`
+([Run a long job](work-with-a-sandbox.md#run-a-long-job)).
 
 ## 7. Make it available to others
 
@@ -343,8 +379,11 @@ and so is what to do when the gate itself refuses your image.
 
 Other refusals: `429 quota_exceeded` when a quota is full (`mocactl sbx quota`), and
 `409 template_exists` when the id is someone else's. A build that fails later, on the host, is
-`failed` with a reason: `probe_failed` when the probe printed something else (match its output
-exactly, and check the moca-ready list above). A build `rejected` at registration with rule `W.id`
+`failed` with a reason: `image_refused` (step `image`) when the build's light image check
+refused the image, naming why (today: an `/etc/hosts` that is a symlink or not a file, or an
+`/etc` outside the image; fix the image as the moca-ready list above says), and `probe_failed` when the probe printed something else (match
+its output exactly, and check the moca-ready list above). A build also warns in its log, without
+failing, when the spec has no `guest_home` or the image's `/etc/hosts` does not map `localhost`. A build `rejected` at registration with rule `W.id`
 was built by a host that isn't set up to install workers itself, on a deployment with
 auto-install: tell an admin, and once the host is fixed, create it again (a rejected build is never
 reused, so the same create queues a new one). Every rule id and error code is in the
@@ -359,3 +398,8 @@ reused, so the same create queues a new one). Every rule id and error code is in
 - [Template API](../reference/templates-api.md): the routes, error codes, rule ids and quotas.
 - [The image gate and its rules](../reference/image-gate.md): the gate record the gated profiles
   need, and every rule it and the create check.
+
+Tested on a sandbox service at v0.12.0 with mocactl from main, 2026-12-09, with a moca-ready
+Python 3.12 image already pushed: steps 4 to 6 (dry run, create, `follow` registered in 84 s,
+`activate --wait`, a sandbox from it, `deactivate`, and `retire --wait`, 10 min). Building and
+pushing the image (step 3) is _(unverified)_ on that date.

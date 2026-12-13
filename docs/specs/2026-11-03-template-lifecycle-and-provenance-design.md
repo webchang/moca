@@ -599,7 +599,7 @@ sent, readable by clients and append-only in provenance, so the agent redacts a 
 reason and log (`SBX_REGISTRY`, URLs, registry hosts, IP addresses, 12-digit account numbers) and
 keeps the full log on the host (a 0700 directory). T and S go byte for byte, so they cannot be
 redacted: one that names `SBX_REGISTRY` is not sent, and the build fails `leak_refused`. A
-failure's reason leads with a code a client can branch on: `pull_failed`, `probe_failed`,
+failure's reason leads with a code a client can branch on: `image_refused` (#1224), `pull_failed`, `probe_failed`,
 `disk_floor`, `spec_refused`, `build_failed` or `leak_refused`; or `agent_error`, when the agent
 cannot carry on with a build it claimed (a gate record it cannot fetch or whose bytes do not match
 its sha256, a report not accepted, no template record or manifest after the build). An agent that
@@ -1016,7 +1016,10 @@ shows it, its digest and its record.
 The profile exists; M7 (the id rule and every spec field, including a spec `id` or `image` that
 differs from the create's: `M7.spec_id`, `M7.spec_image`), M8, M9; the image pinned by digest (M1)
 **from an allowed registry** (`allowedRegistries`; a reference with no host is the build host's
-default registry, `<default>`) and, where the policy lists repositories for that registry
+default registry, `<default>`; the default policy admits `<default>` and the popular public
+registries — `docker.io`, `ghcr.io`, `quay.io`, `mcr.microsoft.com`, `gcr.io`, `registry.k8s.io`,
+`public.ecr.aws`, `registry.access.redhat.com`, `icr.io` and `cgr.dev` — so a create from one
+needs no policy change) and, where the policy lists repositories for that registry
 (`allowedRepositories`), from one of them (rule `registry.repository`; whole path segments,
 `prefix/*` for a prefix; the image's path held to the entries' grammar first, so no uppercase and no
 empty, `.` or `..` segment; a registry with no list allows every repository it serves); the profile's

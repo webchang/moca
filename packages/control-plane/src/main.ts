@@ -4,6 +4,7 @@ import { HostRegistry } from './host-handlers.js';
 import { templateHostsFromEnv, workerTokensFromEnv } from './host-config.js';
 import type { PolicyStore } from './template-policy.js';
 import { MembersStore } from './members.js';
+import { HostLimitsStore } from './host-limits.js';
 import {
   FileTemplateCatalog,
   redisPresenceReader,
@@ -69,6 +70,7 @@ import type { ResultRedisLike } from './turn-result.js';
 import { parseDestination } from './egress-destination.js';
 import { NotifyStore } from './notify-store.js';
 import { startNotifySweep } from './notify-sweep.js';
+import { WantedWake } from './wanted-wake.js';
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
   const v = env[name];
@@ -189,6 +191,10 @@ function identityProviderFromEnv(env: NodeJS.ProcessEnv): IdentityProvider {
     // misconfiguration every OIDC deployment hits first, so it is caught at boot, not mid-login.
     redirectUri,
     adminSubjects,
+    // Login-time enrollment from the id_token's group claim (#1282): w3id emits `groups2`.
+    // The enroll group needs the claim named; the provider refuses one without the other at boot.
+    ...(env.SH_OIDC_GROUP_CLAIM ? { groupClaim: env.SH_OIDC_GROUP_CLAIM } : {}),
+    ...(env.SH_OIDC_ENROLL_GROUP ? { enrollGroup: env.SH_OIDC_ENROLL_GROUP } : {}),
     ...(env.SH_OIDC_SCOPE ? { scope: env.SH_OIDC_SCOPE } : {}),
     // Live login starts one client address may hold (#716); 0 turns the bound off, for a
     // deployment whose clients all arrive from one address. A malformed value refuses to boot.
@@ -884,18 +890,26 @@ export function templateCatalogFromEnv(
   policy?: PolicyStore;
   provenance?: ProvenanceStore;
   members?: MembersStore;
+  hostLimits?: HostLimitsStore;
+  wantedWake?: WantedWake;
 } {
   const dir = env.SH_PROVENANCE_DIR;
   if (!dir) return {};
   if (!dir.startsWith('/')) throw new Error('SH_PROVENANCE_DIR must be an absolute path');
   const provenance = new ProvenanceStore({ dir });
+  const wantedWake = new WantedWake();
   return {
+    wantedWake,
     templates: new FileTemplateCatalog({
       dir,
       declared: config.sandbox?.templates ?? [],
       provenance,
+      onWrite: () => wantedWake.fire(),
     }),
     policy: new FilePolicyStore({ dir, provenance }),
+    // The limits an admin narrowed per template host (#1210): read here, at start, and kept in
+    // memory (this control plane is the file's only writer); a malformed hosts.json fails the start.
+    hostLimits: new HostLimitsStore({ dir, provenance }),
     provenance,
     // Enrollment and roles through the API, beside the catalog; the settings' lists are its
     // bootstrap, never edited by it.
@@ -954,6 +968,7 @@ export function depsFromEnv(env: NodeJS.ProcessEnv): CpDeps {
         (err as Error)?.message ?? String(err),
       ),
     );
+  const stores = templateCatalogFromEnv(env, config);
   return {
     redisReady: () => client.isReady,
     // destroy, not close: close() waits on queued commands, which never drain while disconnected.
@@ -1000,8 +1015,9 @@ export function depsFromEnv(env: NodeJS.ProcessEnv): CpDeps {
     // Readiness (template lifecycle spec §3.3) from the relay's presence records, which the relay
     // writes into this same Redis on either profile.
     presence: redisPresenceReader(client as unknown as PresenceRedisLike),
-    ...templateCatalogFromEnv(env, config),
-    hosts: new HostRegistry(),
+    ...stores,
+    // Each host's narrowing (#1210) applies from its first inventory after the start.
+    hosts: new HostRegistry(stores.hostLimits?.all()),
     // github or oidc, per SH_IDENTITY_PROVIDER (identityProviderFromEnv above); the oidc
     // provider additionally carries the browser-callback half the seam defines.
     identity: identityProviderFromEnv(env),

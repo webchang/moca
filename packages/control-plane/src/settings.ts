@@ -1,5 +1,6 @@
 import type { CpConfig } from './handlers.js';
 import type { HostState } from './host-handlers.js';
+import { limitsOf, type HostLimitsRecord } from './host-limits.js';
 import { DEFAULT_GATE_RECORD_SCHEMA } from './template-policy.js';
 import type { Policy } from './template-policy.js';
 import { SANDBOX_MODE_NAMES } from './sandbox-store.js';
@@ -28,8 +29,8 @@ export interface SettingEntry {
   /**
    * `env:<NAME>`, `default` (the env name unset), `policy:<field>`, `host-report:<host id>` (as
    * this replica last heard from each host; empty until each host's next inventory after a
-   * restart; `reportedAt` shows the age) or `no-report:<host id>` (a configured host that never
-   * reported to this replica).
+   * restart; `reportedAt` shows the age), `no-report:<host id>` (a configured host that never
+   * reported to this replica) or `store:<file>` (a record the API writes into the template store).
    */
   source: string;
   /**
@@ -50,6 +51,8 @@ export interface SettingsInput {
   policy?: Policy;
   /** The template hosts' last inventories, as this replica's registry holds them. */
   hosts: [string, HostState][];
+  /** The admins' narrowings of host limits (#1210), by host id; absent without a template store. */
+  hostLimits?: [string, HostLimitsRecord][];
 }
 
 interface SettingRow {
@@ -65,6 +68,8 @@ interface SettingRow {
    * for a configured host that never reported).
    */
   hostReported?: true;
+  /** A record the API writes into the template store (source `store:<file>`). */
+  stored?: string;
   writeRole: string;
   writer: string;
   /** Rows that apply only on some deployments (the sandbox settings, the policy). */
@@ -145,7 +150,8 @@ export const SETTINGS: readonly SettingRow[] = [
     scope: 'deployment',
     env: 'SH_SANDBOX_MAX_PER_SUBJECT',
     writeRole: OPERATOR,
-    writer: `${SETUP} (SBX_MAX_PER_SUBJECT)`,
+    // The ceiling (#1208): a quota's `sandboxes` may lower one user's cap, never raise it above this.
+    writer: `${SETUP} (SBX_MAX_PER_SUBJECT; the most any user may have, whatever quota.sandboxes says)`,
     applies: sandbox,
     read: (i) => i.config.sandbox!.maxPerSubject,
   },
@@ -364,7 +370,7 @@ export const SETTINGS: readonly SettingRow[] = [
     scope: 'policy',
     policyField: 'profiles',
     writeRole: 'admin; a settings admin to widen',
-    writer: 'PUT /v1/policy (no mocactl command yet)',
+    writer: 'PUT /v1/policy (mocactl sbx policy apply)',
     applies: hasPolicy,
     read: (i) => i.policy!.profiles,
   },
@@ -373,7 +379,7 @@ export const SETTINGS: readonly SettingRow[] = [
     scope: 'policy',
     policyField: 'defaultProfile',
     writeRole: 'admin; a settings admin to widen',
-    writer: 'PUT /v1/policy (no mocactl command yet)',
+    writer: 'PUT /v1/policy (mocactl sbx policy apply)',
     applies: hasPolicy,
     read: (i) => i.policy!.defaultProfile,
   },
@@ -382,7 +388,7 @@ export const SETTINGS: readonly SettingRow[] = [
     scope: 'policy',
     policyField: 'allowedRegistries',
     writeRole: 'a settings admin to add; admin to remove',
-    writer: 'PUT /v1/policy (no mocactl command yet)',
+    writer: 'PUT /v1/policy (mocactl sbx policy apply)',
     applies: hasPolicy,
     read: (i) => i.policy!.allowedRegistries,
   },
@@ -391,7 +397,7 @@ export const SETTINGS: readonly SettingRow[] = [
     scope: 'policy',
     policyField: 'allowedRepositories',
     writeRole: 'a settings admin to add; admin to remove',
-    writer: 'PUT /v1/policy (no mocactl command yet)',
+    writer: 'PUT /v1/policy (mocactl sbx policy apply)',
     applies: hasPolicy,
     read: (i) => i.policy!.allowedRepositories ?? {},
   },
@@ -400,7 +406,7 @@ export const SETTINGS: readonly SettingRow[] = [
     scope: 'policy',
     policyField: 'trustedGateRecords',
     writeRole: 'a settings admin to add; admin to remove',
-    writer: 'PUT /v1/policy (no mocactl command yet)',
+    writer: 'PUT /v1/policy (mocactl sbx policy apply)',
     applies: hasPolicy,
     read: (i) => i.policy!.trustedGateRecords,
   },
@@ -409,7 +415,7 @@ export const SETTINGS: readonly SettingRow[] = [
     scope: 'policy',
     policyField: 'maintenance',
     writeRole: ADMIN,
-    writer: 'PUT /v1/policy (no mocactl command yet)',
+    writer: 'PUT /v1/policy (mocactl sbx policy apply)',
     applies: hasPolicy,
     read: (i) => i.policy!.maintenance === true,
   },
@@ -419,7 +425,7 @@ export const SETTINGS: readonly SettingRow[] = [
     policyField: 'quota',
     writeRole: ADMIN,
     writer:
-      'mocactl sbx templates quota default --templates N --builds-queued N --active N --owned N --memory-mib N',
+      'mocactl sbx templates quota default --templates N --builds-queued N --active N --owned N --memory-mib N --sandboxes N',
     applies: hasPolicy,
     read: (i) => i.policy!.quota,
   },
@@ -455,7 +461,8 @@ export const SETTINGS: readonly SettingRow[] = [
     hostReported: true,
     writeRole: 'host operator (the operator, in the bundle)',
     writer: "the host's host-agent.env (SBX_AGENT_INSTALL; setup.sh SBX_TEMPLATE_AUTO_INSTALL)",
-    each: (i) => i.hosts.map(([id, h]) => ({ id, raw: h.limits.agentInstall })),
+    // As reported: an admin's narrowing (host.{id}.limits) is its own row.
+    each: (i) => i.hosts.map(([id, h]) => ({ id, raw: (h.reported ?? h.limits).agentInstall })),
   },
   {
     // Whether the host takes part in preemption (self-serve templates §7.3): false from an agent
@@ -473,7 +480,18 @@ export const SETTINGS: readonly SettingRow[] = [
     hostReported: true,
     writeRole: 'host operator (the operator, in the bundle)',
     writer: "the host's host-agent.env (SBX_ACTIVE_LIMIT; setup.sh SBX_HOST_ACTIVE_LIMIT)",
-    each: (i) => i.hosts.map(([id, h]) => ({ id, raw: h.limits.activeLimit })),
+    each: (i) => i.hosts.map(([id, h]) => ({ id, raw: (h.reported ?? h.limits).activeLimit })),
+  },
+  {
+    // An admin's narrowing of the host's limits (#1210): placement uses the smaller of it and the
+    // host's own (activeLimit, idle limit), and auto-install off when it says so. Only hosts with one.
+    key: 'host.{id}.limits',
+    scope: 'host',
+    stored: 'hosts.json',
+    writeRole: `${ADMIN} (lifting one: settings admin)`,
+    writer: 'PUT or DELETE /v1/hosts/{host}/limits',
+    applies: (i) => i.stored,
+    each: (i) => (i.hostLimits ?? []).map(([id, r]) => ({ id, raw: limitsOf(r) })),
   },
 ];
 
@@ -515,6 +533,7 @@ export const PUBLIC_SETTINGS: ReadonlySet<string> = new Set([
   'host.{id}.agentInstall',
   'host.{id}.preempt',
   'host.{id}.activeLimit',
+  'host.{id}.limits',
 ]);
 
 /** The env names the rows read, for `settingsEnvSet` (`{ID}` rows are per host, left out). */
@@ -538,6 +557,7 @@ const envName = (env: string, id: string) =>
 
 function sourceOf(row: SettingRow, i: SettingsInput, id: string, raw: unknown): string {
   if (row.policyField) return `policy:${row.policyField}`;
+  if (row.stored) return `store:${row.stored}`;
   // A configured host that never reported has no report to cite: the source says so (`no-report:`,
   // never a host id's `host-report:`). Taken from the registry (has this replica heard from the
   // host?), not from the value, so a host field that may be null is not read as never reported.

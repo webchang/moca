@@ -52,11 +52,22 @@ export interface SbxSandbox {
   owner: string;
   name: string | null;
   template: string;
+  /**
+   * The build it was created from and keeps (template lifecycle spec §3.2): `sha256:<manifest
+   * hash>`, or `imported:<12 hex>`; null on a sandbox from before builds were recorded, absent from
+   * an older control plane.
+   */
+  buildId?: string | null;
   state: 'ready' | 'terminated';
   reason: 'deleted' | 'expired' | null;
   createdAt: number;
   expiresAt: number;
   terminatedAt: number | null;
+  /**
+   * When its owner deleted it after it had expired (`reason` stays `expired`); null otherwise, and
+   * absent from an older control plane.
+   */
+  dismissedAt?: number | null;
   labels: Record<string, string>;
   /** The sandbox's mode (lease-mode spec §8.1). */
   mode: SandboxModeName;
@@ -108,7 +119,6 @@ export interface SbxSandboxCreate {
 
 /** What a create answers: the sandbox, and the build it was served (template lifecycle spec §9). */
 export type SbxCreated = SbxSandbox & {
-  buildId?: string | null;
   templateManifestHash?: string | null;
 };
 
@@ -142,6 +152,8 @@ export type SbxQuota = {
   owned?: number;
   /** The owner's memory allowance for personal templates' active builds (self-serve spec §5.1). */
   memoryMib?: number;
+  /** Live sandboxes the subject may hold at once, within the deployment's per-user cap (#1208). */
+  sandboxes?: number;
 };
 
 /** A subject as `GET /v1/subjects` lists it (enrollment and roles through the API). */
@@ -320,6 +332,11 @@ export interface SbxHost {
   id: string;
   active: { limit: number; used: number };
   idleLimitSeconds: number;
+  /**
+   * An admin narrowed this host's limits (#1210, API 1.57.0): `active.limit` and
+   * `idleLimitSeconds` are the narrowed values. Absent from an older control plane.
+   */
+  narrowed?: true;
   disk: { freeGb: number; floorGb: number };
   /** Only from a host agent that reports its memory: placement's figures, in MiB. */
   memory?: {
@@ -389,7 +406,11 @@ export interface SbxQuotaView {
     source: 'subject' | 'default' | 'unset';
     charged: { template: string; buildId: string; costMib: number }[];
   } | null;
-  sandboxes?: SbxLimitUse;
+  /**
+   * The live-sandbox cap and use; `source` (absent from an older control plane): the subject's
+   * quota, the default quota, or the deployment's setting (#1208).
+   */
+  sandboxes?: SbxLimitUse & { source?: 'subject' | 'default' | 'settings' };
 }
 
 /** One entry of `GET /v1/me/settings`: a value that applies to the caller, and who changes it. */
@@ -449,6 +470,12 @@ export interface SbxPolicyView {
   };
   digest: string;
   record: string;
+  /**
+   * What each rule a profile can require means (#1131), beside the policy: `sbx policy` prints the
+   * server's line for a rule over its own. Absent from an older control plane; read as untrusted
+   * text (a summary that is not a string is ignored).
+   */
+  rules?: Record<string, { summary?: unknown }>;
 }
 
 export class SandboxApiClient extends ControlPlaneClient {
@@ -604,6 +631,39 @@ export class SandboxApiClient extends ControlPlaneClient {
   }
 
   /**
+   * Set the whole policy (§8; admins), always as a compare-and-set: `expect` is the digest the
+   * policy was read with (`?expect=`). If the policy changed since, the control plane writes
+   * nothing (`409 policy_changed`). The answer is the policy as set, and `narrowed`: the builds
+   * a trust removal made private.
+   */
+  putPolicy(
+    policy: SbxPolicyView['policy'],
+    expect: string,
+  ): Promise<SbxPolicyView & { narrowed?: { template: string; buildId: string }[] }> {
+    return this.json('PUT', '/v1/policy', { body: policy, query: { expect } });
+  }
+
+  /**
+   * PUT /v1/policy's dry run (#1206; admins): `POST /v1/policy/dry-run`, the same body and
+   * `?expect=`. The control plane makes the write's checks, stores or changes no policy and adds
+   * no audit entry (on a deployment that has never stored a policy, the first read records the
+   * default policy, as GET /v1/policy does): the answer is the digest the write would store the
+   * policy under and the builds it would make private, or the refusal the write would give (an
+   * ApiError, as putPolicy's). A control plane without the route (before API 1.55.0) answers 404.
+   */
+  dryRunPolicy(
+    policy: SbxPolicyView['policy'],
+    expect: string,
+  ): Promise<{
+    dryRun: true;
+    policy: SbxPolicyView['policy'];
+    digest: string;
+    narrowed?: { template: string; buildId: string }[];
+  }> {
+    return this.json('POST', '/v1/policy/dry-run', { body: policy, query: { expect } });
+  }
+
+  /**
    * Set a subject's quota, or the default; null removes a subject's override (§5.2; admins).
    * `expect`, when given, is the value read before: the control plane writes only if the target's
    * quota is that now, else `409 quota_changed` with nothing written. It goes as `?expect=` its
@@ -656,7 +716,10 @@ export class SandboxApiClient extends ControlPlaneClient {
     );
   }
 
-  deleteSandbox(id: string): Promise<{ id: string; state: 'terminated'; reason: string }> {
+  /** `dismissedAt` is absent from a control plane before 1.55.0. */
+  deleteSandbox(
+    id: string,
+  ): Promise<{ id: string; state: 'terminated'; reason: string; dismissedAt?: number | null }> {
     return this.json('DELETE', `/v1/sandboxes/${encodeURIComponent(id)}`);
   }
 

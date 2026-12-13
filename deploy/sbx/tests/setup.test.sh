@@ -61,6 +61,11 @@ case "$1 $2" in
   f="$MOCK_STATE/pvc-$3.json"
   [[ ! -f "$f" ]] || cat "$f"
   exit 0 ;;
+'get storageclass')
+  # A StorageClass's volumeBindingMode in MOCK_STATE/storageclass-NAME.mode (none by default: the
+  # read answers empty, so the store's Immediate-binding warning does not fire).
+  [[ ! -f "$MOCK_STATE/storageclass-$3.mode" ]] || cat "$MOCK_STATE/storageclass-$3.mode"
+  exit 0 ;;
 'create secret')
   # create secret tls NAME -n NS --cert=F --key=F --dry-run=client -o json
   name="$4" cert='' key=''
@@ -128,6 +133,68 @@ case "$1 $2" in
   exit 0 ;;
 'apply -k')
   cp "$3/kustomization.yaml" "$MOCK_STATE/applied-kustomization.yaml"
+  exit 0 ;;
+'get pods')
+  # The control plane's pods: one Ready one, unless MOCK_NO_CP_POD (none ready: a rollout that never
+  # came up). Only what apply_policy selects on.
+  if [[ -n "${MOCK_NO_CP_POD:-}" ]]; then echo '{"items":[]}'; else
+    echo '{"items":[{"metadata":{"name":"moca-control-plane-old","deletionTimestamp":"2026-12-11T00:00:00Z"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}},{"metadata":{"name":"moca-control-plane-1"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}]}'
+  fi
+  exit 0 ;;
+'exec -i')
+  # A fake control plane behind `kubectl exec -i POD -c control-plane -- node -e SCRIPT`: one
+  # {token, method, path[, body]} on stdin, one {status, body} out, as POLICY_REQUEST prints it. The
+  # policy is MOCK_STATE/cp-policy.json (MOCK_STATE/cp-default.json until a write); the bearer must
+  # be moca-mu1's SH_INSTALLER_TOKEN. Each request is logged as "POD METHOD PATH" (no token).
+  # MOCK_PUT_STATUS=400: the control plane refuses the PUT's body (its own validation).
+  # POST /v1/policy/dry-run answers what the PUT would, storing nothing; MOCK_DRY_STATUS=403 refuses
+  # it (a widening, say), MOCK_NO_DRY_RUN=1 is a control plane before 1.55.0 (404), and
+  # MOCK_NARROWED (a JSON array of {template, buildId}) is what a trust removal would make private.
+  req="$(cat)"
+  pod="$5"
+  method="$(jq -r .method <<<"$req")" path="$(jq -r .path <<<"$req")"
+  printf '%s %s %s\n' "$pod" "$method" "$path" >>"$MOCK_STATE/policy-requests.log"
+  want="$(jq -r '.data.SH_INSTALLER_TOKEN // empty' "$MOCK_STATE/secret-moca-mu1.json" 2>/dev/null | base64 --decode)"
+  answer() { jq -nc --argjson s "$1" --arg b "$2" '{status: $s, body: $b}'; }
+  [[ -n "$want" && "$(jq -r .token <<<"$req")" == "$want" ]] || { answer 401 '{"error":"unauthorized"}'; exit 0; }
+  cur="$MOCK_STATE/cp-policy.json"
+  [[ -f "$cur" ]] || cur="$MOCK_STATE/cp-default.json"
+  dig() { printf 'sha256:%s' "$(jq -cS . "$1" | tr -d '\n' | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)"; }
+  view() { jq -c --arg d "$(dig "$1")" '{policy: ., digest: $d, record: ("sha256:" + ("e" * 64))}' "$1"; }
+  case "$method" in
+  GET) answer 200 "$(view "$cur")" ;;
+  PUT)
+    expect="${path#*expect=}"
+    [[ "$path" == *expect=* ]] || expect=''
+    if [[ -n "${MOCK_PUT_STATUS:-}" ]]; then
+      answer "$MOCK_PUT_STATUS" '{"error":"invalid_request","message":"profiles.base.envelope.maxGuestMb must be a positive integer"}'
+    elif [[ -n "$expect" && "$expect" != "$(dig "$cur")" ]]; then
+      answer 409 "$(jq -nc --arg d "$(dig "$cur")" '{error: "policy_changed", message: "the policy changed since it was read: nothing written; read it again, then write", digest: $d}')"
+    else
+      jq -c .body <<<"$req" >"$MOCK_STATE/cp-policy.json"
+      answer 200 "$(view "$MOCK_STATE/cp-policy.json")"
+    fi ;;
+  POST)
+    expect="${path#*expect=}"
+    [[ "$path" == *expect=* ]] || expect=''
+    if [[ "${path%%\?*}" != /v1/policy/dry-run || -n "${MOCK_NO_DRY_RUN:-}" ]]; then
+      answer 404 '{"error":"not_found","message":"no such route"}'
+    elif [[ -n "${MOCK_DRY_STATUS:-}" ]]; then
+      answer "$MOCK_DRY_STATUS" '{"error":"forbidden","message":"widening the template policy needs an admin named in the settings"}'
+    elif [[ -n "$expect" && "$expect" != "$(dig "$cur")" ]]; then
+      answer 409 '{"error":"policy_changed","message":"the policy changed since it was read"}'
+    else
+      jq -c .body <<<"$req" >"$MOCK_STATE/dry-body.json"
+      answer 200 "$(jq -c --arg d "$(dig "$MOCK_STATE/dry-body.json")" --argjson n "${MOCK_NARROWED:-[]}" \
+        '{dryRun: true, policy: ., digest: $d} + (if ($n | length) > 0 then {narrowed: $n} else {} end)' "$MOCK_STATE/dry-body.json")"
+    fi ;;
+  *) answer 404 '{"error":"not_found"}' ;;
+  esac
+  exit 0 ;;
+'auth whoami')
+  # The kubeconfig's user: MOCK_WHOAMI, or a cluster that does not answer (exit 1) when unset.
+  [[ -n "${MOCK_WHOAMI:-}" ]] || { echo 'error: the server could not find the requested resource' >&2; exit 1; }
+  printf '%s' "$MOCK_WHOAMI"
   exit 0 ;;
 'rollout status')
   # MOCK_ROLLOUT_FAIL=KIND/NAME: that rollout times out.
@@ -281,6 +348,8 @@ refusals=(
   'export SBX_MAX_PER_SUBJECT=999999999 => SBX_MAX_PER_SUBJECT must be'
   'export SBX_MAX_TOTAL=1000000 => SBX_MAX_TOTAL must be'
   'export SBX_STORAGE_CLASS=Not_A_Class => SBX_STORAGE_CLASS must be a storage class name'
+  'export SBX_TEMPLATE_STORAGE_CLASS=metro-class => SBX_TEMPLATE_STORAGE_CLASS needs SBX_TEMPLATE_STORE=1'
+  'export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS=kvm SBX_TEMPLATE_STORAGE_CLASS=Not_A_Class => SBX_TEMPLATE_STORAGE_CLASS must be a storage class name'
   'unset SBX_TEMPLATES_FILE => SBX_TEMPLATES_FILE is required'
   "export SBX_TEMPLATES_FILE=\$TMP/bad-worker.json => template worker 'sbx_other' is not in SBX_WORKERS"
   'export SBX_TEMPLATES_FILE=$TMP/bad-two.json => serves two templates'
@@ -420,7 +489,7 @@ fi
 [[ "$(cm sbx-settings SH_SANDBOX_MAX_PER_SUBJECT)" == 3 && "$(cm sbx-settings SH_SANDBOX_MAX_TOTAL)" == 40 ]] || fail 'quotas'
 [[ "$(cm sbx-settings SH_SANDBOX_MAX_INFLIGHT)" == 2 ]] || fail 'in-flight cap'
 [[ -z "$(cm sbx-settings SH_SANDBOX_MAX_CONCURRENT_CREATES)" ]] || fail 'the create bound is written with SBX_MAX_CONCURRENT_CREATES unset'
-[[ "$(cm sbx-settings SH_SANDBOX_MODES_ALLOWED)" == per-exec,lease ]] || fail 'level 1 only is not allowed by default (SH_SANDBOX_MODES_ALLOWED, #844)'
+[[ "$(cm sbx-settings SH_SANDBOX_MODES_ALLOWED)" == per-exec,lease,lease+processes ]] || fail 'levels 1 and 2 are not allowed by default (SH_SANDBOX_MODES_ALLOWED, #844)'
 [[ "$(cm sbx-settings SH_SANDBOX_IDLE_CEILING_S)" == 1800 ]] || fail 'idle ceiling default (1800 s)'
 [[ "$(cm sbx-settings SH_SANDBOX_CACHE_DROP_CEILING_S)" == 1800 ]] || fail 'cache drop ceiling default (1800 s)'
 [[ "$(cm sbx-settings SH_SANDBOX_TOKEN_TTL_SECONDS)" == 900 ]] || fail 'token TTL default (15 min)'
@@ -578,8 +647,8 @@ grep -q 'sbx_default sbx_py312' "$TMP/out" || fail 'the lowering refusal does no
 grep -qx 'SH_WORKSPACE_IDLE=768h' "$GEN/workers/sbx_default/worker.env" || fail 'the refused lowering rewrote a bundle'
 pass 'SBX_LOWER_WORKSPACE_IDLE=1 is refused without SBX_ACK_HOSTS=1, with no advice to reinstall now'
 
-# Acknowledged: the lower idle is written. The in-flight cap is the relay's too, so it moves the hash
-# on both pods (the apply rolls them).
+# Acknowledged: the lower idle is written. The lowered maximum moves the control plane's hash and the
+# in-flight cap the relay's (the apply rolls both).
 run_setup export SBX_MAX_LIFETIME_DAYS=20 SBX_LOWER_WORKSPACE_IDLE=1 SBX_MAX_INFLIGHT=4 SBX_ACK_HOSTS=1 ||
   fail 'an acknowledged lowered idle failed'
 grep -q 'WARNING: SH_WORKSPACE_IDLE is lowered from 768h to 528h' "$TMP/out" || fail 'the acknowledged lowering does not warn'
@@ -591,7 +660,7 @@ grep -q 'WARNING: SH_WORKSPACE_IDLE changed, with a lower SH_WORKSPACE_IDLE: re-
 grep -qx 'SH_WORKSPACE_IDLE=528h' "$GEN/workers/sbx_default/worker.env" || fail 'the acknowledged lowering did not write 528h'
 render
 [[ "$(pod_hash moca-control-plane)" != "$cp_hash" && "$(pod_hash sandbox-relay)" != "$relay_hash" ]] ||
-  fail 'a change to the in-flight cap did not move the hash on both pods'
+  fail 'a change to the maximum lifetime and the in-flight cap did not move the hash on both pods'
 pass 'with SBX_LOWER_WORKSPACE_IDLE=1 and SBX_ACK_HOSTS=1 the lower idle (528h) is written, and the hash follows'
 
 # A raise alters the workers' SH_WORKSPACE_IDLE, which a running worker keeps until install-host.sh
@@ -860,7 +929,7 @@ grep -A4 -- '- name: SH_SANDBOX_MODES_ALLOWED$' "$TMP/render.yaml" | grep -q 'na
 grep -A4 -- '- name: SH_SANDBOX_IDLE_CEILING_S$' "$TMP/render.yaml" | grep -q 'name: sbx-settings' ||
   fail 'the control plane does not read SH_SANDBOX_IDLE_CEILING_S from sbx-settings'
 run_setup true || fail 'the run back to the defaults failed'
-[[ "$(cm sbx-settings SH_SANDBOX_MODES_ALLOWED)" == per-exec,lease ]] || fail 'the run back to the defaults did not return to level 1 only (per-exec,lease)'
+[[ "$(cm sbx-settings SH_SANDBOX_MODES_ALLOWED)" == per-exec,lease,lease+processes ]] || fail 'the run back to the defaults did not return to levels 1 and 2 (per-exec,lease,lease+processes)'
 grep -qx 'SH_LEASE_IDLE_CEILING_S=1800' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle ceiling did not return to 1800'
 render
 [[ "$(pod_hash moca-control-plane)" == "$cp_hash" ]] || fail 'the hash did not return with the defaults'
@@ -1201,6 +1270,28 @@ for ref in $(jq -r '.[] | select(.kind == "Deployment" and .metadata.name == "mo
 done
 pass 'an oidc deployment writes the identity settings, oidc: subjects and no GitHub client id'
 
+# The group-claim keys (#1282): written when set, pruned when not (the run above set none).
+for k in SH_OIDC_GROUP_CLAIM SH_OIDC_ENROLL_GROUP; do
+  jq -e --arg k "$k" '.data | has($k) | not' "$MOCK_STATE/configmap-moca-settings.json" >/dev/null ||
+    fail "an oidc run with no group settings must not write $k"
+done
+reset_state
+( base_env; unset SBX_GITHUB_CLIENT_ID
+  export SBX_IDENTITY_PROVIDER=oidc SBX_OIDC_ISSUER=https://idp.example.invalid/oidc/endpoint/default \
+    SBX_OIDC_CLIENT_ID=0123456789abcdef SBX_OIDC_REDIRECT_URI=https://sbx-api.apps.example.invalid/v1/auth/oidc/callback \
+    SBX_ALLOWED_SUBJECTS='oidc:ghe@us.ibm.com' \
+    SBX_OIDC_GROUP_CLAIM=groups2 SBX_OIDC_ENROLL_GROUP=rossoctl
+  bash "$SETUP" ) >"$TMP/out" 2>&1 || { cat "$TMP/out" >&2; fail 'the oidc group-claim run failed'; }
+[[ "$(cm moca-settings SH_OIDC_GROUP_CLAIM)" == groups2 ]] || fail 'oidc group claim not written'
+[[ "$(cm moca-settings SH_OIDC_ENROLL_GROUP)" == rossoctl ]] || fail 'oidc enroll group not written'
+pass 'oidc group-claim settings: written when set, absent when not'
+# A group without its claim, or a name with a space, is refused before anything applies.
+reset_state
+refuse_each reset_state "export SBX_IDENTITY_PROVIDER=oidc SBX_OIDC_ISSUER=https://idp.example.invalid SBX_OIDC_CLIENT_ID=c SBX_OIDC_REDIRECT_URI=https://sbx-api.apps.example.invalid/cb " \
+  'SBX_OIDC_ENROLL_GROUP=rossoctl => needs SBX_OIDC_GROUP_CLAIM' \
+  "export SBX_OIDC_GROUP_CLAIM=groups2 SBX_OIDC_ENROLL_GROUP='rosso ctl' => must be a single printable token"
+pass 'the oidc group-claim knobs are refused before anything applies: a group without its claim, a name with a space'
+
 # 13b'. The two #937 knobs set: written as given; and both reach the control plane's env (the base
 # reads them as optional keys of moca-settings).
 reset_state
@@ -1257,6 +1348,53 @@ for pvc in moca-sbx-templates moca-sbx-credentials; do
     fail "SBX_STORAGE_CLASS did not reach the $pvc PVC"
 done
 pass 'SBX_STORAGE_CLASS lands on the redis templates and every PVC the run renders'
+
+# 13c-bis. SBX_TEMPLATE_STORAGE_CLASS: the store's own class. A multi-zone cluster puts only the
+# store on a WaitForFirstConsumer class (both block claims then bind in the pod's zone) without
+# moving the claims that already exist onto it. Unset, it follows SBX_STORAGE_CLASS as before.
+reset_state
+run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORAGE_CLASS=metro-class SBX_TEMPLATE_STORE=1 SBX_EGRESS_CREDENTIALS=1 ||
+  { cat "$TMP/out" >&2; fail 'the SBX_TEMPLATE_STORAGE_CLASS run failed'; }
+render
+KUBECONFIG=/dev/null "$REAL_KUBECTL" label --local -f "$TMP/render.yaml" sbx-render- -o json 2>/dev/null | jq -s . >"$TMP/render.json"
+[[ "$(jq -r '.[] | select(.kind == "StatefulSet" and .metadata.name == "redis") | .spec.volumeClaimTemplates[0].spec.storageClassName' "$TMP/render.json" 2>/dev/null)" == ocs-storagecluster-ceph-rbd ]] ||
+  fail 'SBX_TEMPLATE_STORAGE_CLASS leaked into the redis volumeClaimTemplates'
+for pvc in moca-sbx-templates:metro-class moca-sbx-credentials:ocs-storagecluster-ceph-rbd; do
+  [[ "$(jq -r --arg n "${pvc%%:*}" '.[] | select(.kind == "PersistentVolumeClaim" and .metadata.name == $n) | .spec.storageClassName' "$TMP/render.json" 2>/dev/null)" == "${pvc#*:}" ]] ||
+    fail "SBX_TEMPLATE_STORAGE_CLASS gave ${pvc%%:*} the wrong class"
+done
+reset_state
+run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORE=1 ||
+  { cat "$TMP/out" >&2; fail 'the store run without the template class failed'; }
+render
+KUBECONFIG=/dev/null "$REAL_KUBECTL" label --local -f "$TMP/render.yaml" sbx-render- -o json 2>/dev/null | jq -s . >"$TMP/render.json"
+[[ "$(jq -r '.[] | select(.kind == "PersistentVolumeClaim" and .metadata.name == "moca-sbx-templates") | .spec.storageClassName' "$TMP/render.json" 2>/dev/null)" == ocs-storagecluster-ceph-rbd ]] ||
+  fail 'an unset SBX_TEMPLATE_STORAGE_CLASS did not default to SBX_STORAGE_CLASS'
+pass 'SBX_TEMPLATE_STORAGE_CLASS lands on the store PVC alone; unset, it follows SBX_STORAGE_CLASS'
+
+# 13c-bis. The multi-zone warning: it fires only when a second block claim is rendered (egress
+# credentials or combined) and the store's class binds Immediately. With one block claim an
+# Immediate class is harmless, and a WaitForFirstConsumer class is the fix the warning names.
+reset_state
+printf 'Immediate\n' >"$MOCK_STATE/storageclass-metro-class.mode"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_EGRESS_CREDENTIALS=1 SBX_TEMPLATE_STORAGE_CLASS=metro-class ||
+  { cat "$TMP/out" >&2; fail 'the Immediate-class store run failed'; }
+grep -q 'WARNING: storage class metro-class' "$TMP/out" ||
+  fail "the immediate-binding warning did not fire with a second block claim: $(tail -2 "$TMP/out")"
+reset_state
+printf 'WaitForFirstConsumer\n' >"$MOCK_STATE/storageclass-metro-class.mode"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_EGRESS_CREDENTIALS=1 SBX_TEMPLATE_STORAGE_CLASS=metro-class ||
+  { cat "$TMP/out" >&2; fail 'the WaitForFirstConsumer store run failed'; }
+! grep -q 'WARNING: storage class metro-class' "$TMP/out" ||
+  fail 'a WaitForFirstConsumer store class warned about zones'
+# Egress credentials off: the store is the only block claim, so an Immediate class changes nothing.
+reset_state
+printf 'Immediate\n' >"$MOCK_STATE/storageclass-metro-class.mode"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_STORAGE_CLASS=metro-class ||
+  { cat "$TMP/out" >&2; fail 'the store-only run failed'; }
+! grep -q 'WARNING: storage class metro-class' "$TMP/out" ||
+  fail 'a single block claim warned about zones'
+pass 'the immediate-binding warning fires only with a second block claim; WaitForFirstConsumer and a single claim stay quiet'
 
 # 13c'. The knob against a deployment that already exists: a live redis StatefulSet's
 # volumeClaimTemplates are immutable (the API forbids the change in place), so a mismatching run
@@ -1379,6 +1517,29 @@ run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd ||
   fail 'the preflight read a PVC this run does not render'
 pass 'SBX_STORAGE_CLASS against existing component PVCs: both mismatch directions refused before anything applies, match, classless and default-class-filled pass, unrendered claims unread'
 
+# 13c-bis. The store's own knob against a live claim: it pins the store PVC while the other
+# claims keep SBX_STORAGE_CLASS, and a mismatch either way is refused naming the template knob.
+reset_state
+pvc_class moca-sbx-templates metro-class
+pvc_class moca-sbx-credentials ocs-storagecluster-ceph-rbd
+run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORAGE_CLASS=metro-class SBX_TEMPLATE_STORE=1 SBX_EGRESS_CREDENTIALS=1 ||
+  { cat "$TMP/out" >&2; fail 'the store on its own class beside a matching credentials claim was refused'; }
+reset_state
+pvc_class moca-sbx-templates old-class
+! run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORAGE_CLASS=metro-class SBX_TEMPLATE_STORE=1 ||
+  fail 'a differing template class on an existing store PVC was not refused'
+grep -q 'SBX_TEMPLATE_STORAGE_CLASS=metro-class' "$TMP/out" ||
+  fail "the store-class refusal does not name its knob: $(tail -2 "$TMP/out")"
+# The knob unset falls back to SBX_STORAGE_CLASS; a live store class from an earlier template-knob
+# run is then a mismatch, and the refusal names the template knob as the way to keep it.
+reset_state
+pvc_class moca-sbx-templates metro-class
+! run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORE=1 ||
+  fail 'a store PVC on the template class passed a run with the template knob unset'
+grep -q 'SBX_TEMPLATE_STORAGE_CLASS=metro-class' "$TMP/out" ||
+  fail "the reverse store-class refusal does not name the fix: $(tail -2 "$TMP/out")"
+pass 'SBX_TEMPLATE_STORAGE_CLASS pins the store claim alone: match passes, a mismatch either way is refused naming the template knob'
+
 
 # 13c''. Combined renders its own third claim (moca-credentials, the harness's file credential
 # store, pvc-credentials.yaml): the knob must reach it too, or a no-default-class cluster leaves
@@ -1412,8 +1573,8 @@ pass 'SBX_STORAGE_CLASS against combined'"'"'s existing moca-credentials PVC: re
 
 # 14a. Off is byte-identical: the generated kustomization.yaml, both ConfigMaps, the applied object
 # set and both hashes are today's, written out here as the golden copy (each recomputed from today's
-# definition: the control plane's from every settings line, the relay's from its two, each with the
-# keyset and the two route certificates).
+# definition: the control plane's from every settings line it reads, the relay's from its two, each
+# with the keyset and the two route certificates; the in-flight cap is the relay's alone, #1214).
 reset_state
 run_setup true || fail 'first run (egress off) failed'
 HASH="$({
@@ -1421,8 +1582,8 @@ HASH="$({
   printf '%s\n' 'SH_ALLOWED_SUBJECTS=github:1,github:2' "SH_SANDBOX_TEMPLATES=$(jq -c . "$TMP/templates.json")" \
     'SH_SANDBOX_EXEC_ENDPOINT=sbx-exec.apps.example.invalid:443' 'SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' \
     'SH_SANDBOX_LIFETIME_SECONDS=604800' 'SH_SANDBOX_MAX_LIFETIME_SECONDS=2592000' 'SH_SANDBOX_TOKEN_TTL_SECONDS=900' 'SH_SANDBOX_RETENTION_SECONDS=1209600' \
-    'SH_SANDBOX_MAX_PER_SUBJECT=3' 'SH_SANDBOX_MAX_TOTAL=40' 'SH_SANDBOX_MAX_INFLIGHT=2' \
-    'SH_SANDBOX_MODES_ALLOWED=per-exec,lease' 'SH_SANDBOX_IDLE_CEILING_S=1800' 'SH_SANDBOX_CACHE_DROP_CEILING_S=1800' "SH_SANDBOX_EXEC_CA=$(cat "$GEN/exec-ca.crt")"
+    'SH_SANDBOX_MAX_PER_SUBJECT=3' 'SH_SANDBOX_MAX_TOTAL=40' \
+    'SH_SANDBOX_MODES_ALLOWED=per-exec,lease,lease+processes' 'SH_SANDBOX_IDLE_CEILING_S=1800' 'SH_SANDBOX_CACHE_DROP_CEILING_S=1800' "SH_SANDBOX_EXEC_CA=$(cat "$GEN/exec-ca.crt")"
   raw_val sbx-token-keys PUBLIC_KEYS
   raw_val moca-relay-tls tls.crt
   raw_val sbx-exec-tls tls.crt
@@ -2231,3 +2392,265 @@ reset_state
 run_setup export SBX_WORKSPACE_IMAGE_MB=4096 || fail "SBX_WORKSPACE_IMAGE_MB=4096 was refused: $(tail -2 "$TMP/out")"
 grep -qx 'SH_WORKSPACE_IMAGE_MB=4096' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle does not carry SBX_WORKSPACE_IMAGE_MB=4096'
 pass 'SBX_WORKSPACE_IMAGE_MB=4096 (above the old fixed 2048) is accepted when the disk check holds'
+
+# 21. Each pod's settings hash covers what that pod reads (#1214). A shim openssl keeps each `dgst`
+#     input, so what each hash covers is read back from the run, not recomputed here. The guard:
+#     every moca-settings or sbx-settings key the rendered control plane (and, on combined, the
+#     supervisor) maps, base and overlay alike, that the run writes is a line of SETTINGS_HASH's
+#     input, with its value, and likewise every key the relay maps in RELAY_HASH's; so an edit that
+#     drops a key the control plane reads from its hash fails here. SH_SANDBOX_MAX_INFLIGHT, which
+#     only the relay reads, is in the relay's input alone.
+mkdir -p "$TMP/dgstssl"
+printf '#!/usr/bin/env bash\nif [[ "$1" == dgst ]]; then f="$MOCK_DGST/$(ls "$MOCK_DGST" | wc -l | tr -d " ")"; cat >"$f"; exec %q "$@" <"$f"; fi\nexec %q "$@"\n' \
+  "$REAL_OPENSSL" "$REAL_OPENSSL" >"$TMP/dgstssl/openssl"
+chmod +x "$TMP/dgstssl/openssl"
+# dgst_run ARGS...: run_setup with the shim, the dgst inputs in $TMP/dgst; then CP_IN and RELAY_IN
+# name the control plane's and the relay's hash inputs.
+dgst_run() {
+  rm -rf "$TMP/dgst"; mkdir -p "$TMP/dgst"
+  run_setup eval "export PATH=\"$TMP/dgstssl:\$PATH\" MOCK_DGST=\"$TMP/dgst\"; $*" || fail "the run failed: $*"
+  CP_IN="$(grep -la '^SH_ALLOWED_SUBJECTS=' "$TMP"/dgst/* | head -1)"
+  RELAY_IN="$(for f in "$TMP"/dgst/*; do ! grep -aqxF 'SH_SANDBOX_TOKEN_ISSUER=sbx-control-plane' < <(head -n 1 "$f") || echo "$f"; done | head -1)"
+  [[ -n "$CP_IN" && -n "$RELAY_IN" && "$CP_IN" != "$RELAY_IN" ]] || fail 'the shim did not catch both hash inputs'
+}
+# mapped DEPLOYMENT CONTAINER: the moca-settings and sbx-settings keys that container maps, one
+# 'map key' per line; it must not read either map whole (envFrom), or every key would count.
+mapped() {
+  local c
+  c="$(robj Deployment "$1" | jq -c --arg c "$2" '.spec.template.spec.containers[] | select(.name == $c)')"
+  [[ -n "$c" ]] || fail "no container $2 in Deployment $1"
+  ! jq -e '[.envFrom[]?.configMapRef.name] | any(. == "moca-settings" or . == "sbx-settings")' <<<"$c" >/dev/null ||
+    fail "$1 reads a settings map whole (envFrom): hash every key, or map them one by one"
+  jq -r '.env[]?.valueFrom.configMapKeyRef | select(. != null) | select(.name == "moca-settings" or .name == "sbx-settings") | "\(.name) \(.key)"' <<<"$c"
+}
+# covered INPUT DEPLOYMENT CONTAINER: every key the container maps that the run wrote is a line of
+# INPUT (with its value when one line); prints how many were checked.
+covered() {
+  local input="$1" map key v n=0 refs
+  refs="$(mapped "$2" "$3")"
+  while read -r map key; do
+    [[ -n "$key" ]] || continue
+    jq -e --arg k "$key" '.data | has($k)' "$MOCK_STATE/configmap-$map.json" >/dev/null || continue
+    v="$(cm "$map" "$key")"
+    if [[ "$v" == *$'\n'* ]]; then grep -q "^$key=" "$input"; else grep -qxF -- "$key=$v" "$input"; fi ||
+      fail "$2 maps $map/$key, but its settings hash does not cover it"
+    n=$((n + 1))
+  done <<<"$refs"
+  [[ "$n" -gt 0 ]] || fail "no settings key checked for $2"
+  echo "$n"
+}
+reset_state
+dgst_run "export SBX_MAX_CONCURRENT_CREATES=8 SBX_EGRESS_CREDENTIALS=1 SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS=kvm-a SBX_TEMPLATE_AUTO_INSTALL=1 SBX_WORKER_TOKEN_TTL_S=86400 SBX_TEST_USERS=5 SBX_TEST_USERS_ACK=i-know-this-is-not-for-production SBX_TEST_USERS_ENROLLED=1"
+render; render_json
+# One assignment per line: in `a="$(x)" b="$(y)"` only y's status counts, so x's fail would be lost.
+n_cp="$(covered "$CP_IN" moca-control-plane control-plane)"
+n_relay="$(covered "$RELAY_IN" sandbox-relay sandbox-relay)"
+! grep -q '^SH_SANDBOX_MAX_INFLIGHT=' "$CP_IN" || fail 'the control plane'"'"'s settings hash covers the relay-only SH_SANDBOX_MAX_INFLIGHT'
+grep -qx 'SH_SANDBOX_MAX_INFLIGHT=2' "$RELAY_IN" || fail 'the relay'"'"'s settings hash does not cover SH_SANDBOX_MAX_INFLIGHT'
+m="$(mapped moca-control-plane control-plane)"
+! grep -q ' SH_SANDBOX_MAX_INFLIGHT$' <<<"$m" || fail 'the control plane maps SH_SANDBOX_MAX_INFLIGHT: it is no longer relay-only'
+pass "each pod's settings hash covers every settings key it maps ($n_cp for the control plane, $n_relay for the relay), and the in-flight cap is the relay's alone"
+
+# The same guard on combined, for the control plane and the supervisor (both on SETTINGS_HASH).
+rm -rf "$MOCK_STATE"; mkdir -p "$MOCK_STATE"; : >"$MOCK_LOG"
+GEN0="$GEN"; GEN="$REPO/deploy/sbx/.generated-moca-sbx-combined-test"; rm -rf "$GEN"
+RW="ghcr.io/example/moca-remote-worker@sha256:$(printf 'a%.0s' {1..64})"
+MI="ghcr.io/example/moca@sha256:$(printf 'b%.0s' {1..64})"
+dgst_run "export SBX_PROFILE=combined SBX_MOCA_HOST=moca.apps.example.invalid SBX_NAMESPACE=moca-sbx-combined-test SBX_SANDBOX_IMAGE=$RW SBX_IMAGE=$MI"
+render; render_json
+n_cp="$(covered "$CP_IN" moca-control-plane control-plane)"
+n_relay="$(covered "$RELAY_IN" sandbox-relay sandbox-relay)"
+n_sup=0
+[[ -n "$(robj Deployment moca-supervisor)" ]] || fail 'combined renders no moca-supervisor'
+for c in $(robj Deployment moca-supervisor | jq -r '.spec.template.spec.containers[].name'); do
+  m="$(mapped moca-supervisor "$c")"
+  [[ -n "$m" ]] || continue
+  n="$(covered "$CP_IN" moca-supervisor "$c")"
+  n_sup=$((n_sup + n))
+done
+! grep -q '^SH_SANDBOX_MAX_INFLIGHT=' "$CP_IN" || fail 'on combined, the control plane'"'"'s settings hash covers SH_SANDBOX_MAX_INFLIGHT'
+GEN="$GEN0"
+pass "on combined too: the control plane's ($n_cp keys), the supervisor's ($n_sup) and the relay's ($n_relay) settings hashes cover every key each maps"
+
+# A change to the in-flight cap alone rolls the relay and leaves the control plane be; a change to a
+# key the control plane reads (the idle ceiling) still rolls the control plane.
+reset_state
+run_setup true || fail 'the baseline run failed'
+render
+cp_hash="$(pod_hash moca-control-plane)" relay_hash="$(pod_hash sandbox-relay)"
+run_setup export SBX_MAX_INFLIGHT=3 || fail "SBX_MAX_INFLIGHT=3 failed: $(tail -2 "$TMP/out")"
+[[ "$(cm sbx-settings SH_SANDBOX_MAX_INFLIGHT)" == 3 ]] || fail 'the in-flight cap did not reach sbx-settings'
+render
+[[ "$(pod_hash sandbox-relay)" != "$relay_hash" ]] || fail 'a change to the in-flight cap did not roll the relay'
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash" ]] || fail 'a change to the in-flight cap alone rolled the control plane (#1214)'
+run_setup export SBX_MAX_INFLIGHT=3 SBX_IDLE_CEILING_S=900 || fail "SBX_IDLE_CEILING_S=900 failed: $(tail -2 "$TMP/out")"
+render
+[[ "$(pod_hash moca-control-plane)" != "$cp_hash" ]] || fail 'a change to the idle ceiling did not roll the control plane'
+pass 'SBX_MAX_INFLIGHT alone rolls the relay and leaves the control plane'"'"'s hash as it was; the idle ceiling still rolls the control plane'
+
+# 22. SBX_TEMPLATE_POLICY_FILE (#1133): the template policy written at install or upgrade through the
+#     control plane's own PUT /v1/policy, a compare-and-set with ?expect=, with the installer
+#     bearer SH_INSTALLER_TOKEN over `kubectl exec` (the mock's fake control plane) -- no login.
+cat >"$TMP/pol-default.json" <<'JSON'
+{"schema":"moca.policy/v1","profiles":{"base":{"requires":["X1"],"envelope":{"maxGuestMb":4096}}},"defaultProfile":"base","allowedRegistries":["<default>"],"trustedGateRecords":[],"quota":{"templates":3,"buildsQueued":2,"active":2}}
+JSON
+# Widened: a registry and a larger envelope (a settings admin's change, made with no login).
+jq -c '.allowedRegistries += ["registry.example.invalid"] | .profiles.base.envelope.maxGuestMb = 8192' \
+  "$TMP/pol-default.json" >"$TMP/pol-wide.json"
+pol_reset() { reset_state; cp "$TMP/pol-default.json" "$MOCK_STATE/cp-default.json"; }
+reqs() { cat "$MOCK_STATE/policy-requests.log" 2>/dev/null || true; }
+applied_digest() { cm sbx-policy-applied SH_POLICY_DIGEST 2>/dev/null || true; }
+stored() { jq -cS . "$MOCK_STATE/cp-policy.json"; }
+PS=(export SBX_TEMPLATE_STORE=1)
+
+# Refused before anything is applied: a file that is not one policy object, a missing file, no
+# store, and the acknowledgement's own value or use without a file.
+printf '{"schema": "moca.policy/v1", "profiles": {' >"$TMP/pol-trunc.json"
+printf '{"schema":"moca.policy/v1","profiles":{}}\n{"schema":"x","profiles":{}}\n' >"$TMP/pol-two.json"
+printf '[{"schema":"moca.policy/v1","profiles":{}}]\n' >"$TMP/pol-array.json"
+printf '{"schema":"moca.policy/v1","defaultProfile":"base"}\n' >"$TMP/pol-noprof.json"
+printf '{"policy":{"schema":1,"profiles":{}},"digest":"sha256:x"}\n' >"$TMP/pol-badview.json"
+: >"$TMP/pol-empty.json"
+refuse_each 'pol_reset' 'export SBX_TEMPLATE_STORE=1; ' \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/pol-trunc.json => is not one JSON value" \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/pol-two.json => is not one JSON value" \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/pol-empty.json => is not one JSON value" \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/pol-array.json => is not a policy" \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/pol-noprof.json => is not a policy" \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/pol-badview.json => is not a policy" \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/nope.json => must name a readable file" \
+  "export SBX_TEMPLATE_STORE=0 SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json => needs the template store" \
+  "export SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json SBX_ACK_POLICY=yes => SBX_ACK_POLICY must be unset or 1" \
+  "export SBX_ACK_POLICY=1 => SBX_ACK_POLICY needs SBX_TEMPLATE_POLICY_FILE"
+[[ -z "$(reqs)" && ! -e "$MOCK_STATE/cp-policy.json" ]] || fail 'a refused policy file reached the control plane'
+pass 'a policy file that is not one JSON object with a schema and profiles, a missing file, no store, and a bad SBX_ACK_POLICY are refused before anything is applied'
+
+# Absent: no policy call, nothing new applied or rendered.
+pol_reset
+run_setup "${PS[@]}" || fail "store on without a policy file failed: $(tail -2 "$TMP/out")"
+! grep -qE '^kubectl (exec|get pods)' "$MOCK_LOG" || fail 'no SBX_TEMPLATE_POLICY_FILE, yet the run called the control plane'
+[[ -z "$(reqs)" ]] || fail "no SBX_TEMPLATE_POLICY_FILE, yet requests: $(reqs)"
+[[ ! -e "$MOCK_STATE/configmap-sbx-policy-applied.json" ]] ||
+  fail 'no SBX_TEMPLATE_POLICY_FILE, yet sbx-policy-applied was applied'
+! grep -q 'sbx-policy-applied' "$MOCK_STATE/applies.log" || fail 'the absent input applied a policy object'
+! grep -q 'template policy' "$TMP/out" || fail 'the absent input logged a policy step'
+render
+cp_hash0="$(pod_hash moca-control-plane)"
+pass 'SBX_TEMPLATE_POLICY_FILE unset: no policy call, no sbx-policy-applied'
+
+# A new store and a valid file: one read, one write with ?expect= the read digest, the diff shown,
+# the new digest printed and kept. The installer bearer never reaches argv or the log. Over the
+# state of the run above: the input adds no credential, so the control plane does not roll.
+run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" || fail "a valid policy file failed: $(tail -5 "$TMP/out")"
+d0="sha256:$(jq -cS . "$TMP/pol-default.json" | tr -d '\n' | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)"
+d1="sha256:$(jq -cS . "$TMP/pol-wide.json" | tr -d '\n' | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)"
+[[ "$(reqs)" == "moca-control-plane-1 GET /v1/policy"$'\n'"moca-control-plane-1 POST /v1/policy/dry-run?expect=$d0"$'\n'"moca-control-plane-1 PUT /v1/policy?expect=$d0" ]] ||
+  fail "a valid file did not make exactly one read, one dry run and one compare-and-set write on the ready pod: $(reqs)"
+[[ "$(stored)" == "$(jq -cS . "$TMP/pol-wide.json")" ]] || fail "the control plane did not get the file's policy: $(stored)"
+grep -qF "template policy written: digest $d1" "$TMP/out" || fail "the new digest is not printed: $(grep 'template policy' "$TMP/out")"
+grep -qF "was $d0" "$TMP/out" || fail 'the old digest is not printed'
+grep -qF "template policy: the control plane's dry run admits the write (digest $d1)" "$TMP/out" ||
+  fail "the control plane's verdict is not printed: $(grep 'template policy' "$TMP/out")"
+grep -qF '+    "registry.example.invalid"' "$TMP/out" && grep -qF -- '-        "maxGuestMb": 4096' "$TMP/out" &&
+  grep -qF '+        "maxGuestMb": 8192' "$TMP/out" || fail "the run does not show what the file changes: $(cat "$TMP/out")"
+[[ "$(applied_digest)" == "$d1" ]] || fail "sbx-policy-applied does not hold the written digest: $(applied_digest)"
+[[ "$(cm sbx-policy-applied SH_POLICY_APPLIED_BY)" == unknown ]] || fail 'a cluster that does not answer whoami is not recorded as unknown'
+[[ "$(cm sbx-policy-applied SH_POLICY_APPLIED_AT)" =~ ^20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z$ ]] ||
+  fail "sbx-policy-applied has no UTC time: $(cm sbx-policy-applied SH_POLICY_APPLIED_AT)"
+ptok="$(secret_val moca-mu1 SH_INSTALLER_TOKEN)"
+[[ "$ptok" =~ ^[0-9a-f]{64}$ ]] || fail 'no 64-hex SH_INSTALLER_TOKEN in moca-mu1'
+! grep -qF "$ptok" "$MOCK_LOG" "$TMP/out" || fail 'the installer bearer reached argv or the log'
+! grep -rqF "$ptok" "$GEN" || fail 'the installer bearer reached the generated overlay or a bundle'
+render
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash0" ]] || fail 'the policy input rolled the control plane'
+cp_hash1="$cp_hash0"
+pass 'a valid file on a new store: one GET, one dry run and one PUT ?expect=<read digest> on the ready pod with the installer bearer, the verdict, the diff and the new digest printed and kept, the bearer never in argv, nothing rolled'
+
+# Re-run with the same file: a read and nothing written; the hash is kept.
+pvc_class moca-sbx-templates ''
+run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" || fail "the re-run failed: $(tail -3 "$TMP/out")"
+[[ "$(reqs | grep -c PUT)" == 1 && "$(reqs | grep -c POST)" == 1 && "$(reqs | grep -c GET)" == 2 ]] || fail "the re-run wrote or checked again: $(reqs)"
+grep -qF "template policy: no change" "$TMP/out" || fail 'the re-run does not say no change'
+render
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash1" ]] || fail 'the re-run rolled the control plane'
+# Unset later: nothing is called, and the hash (and the pod) stay.
+: >"$MOCK_STATE/policy-requests.log"
+run_setup "${PS[@]}" || fail 'a run without the file after one with it failed'
+[[ -z "$(reqs)" ]] || fail "the file unset, yet requests: $(reqs)"
+! grep -q 'template policy' "$TMP/out" || fail 'the file unset, yet a policy step was logged'
+render
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash1" && "$(secret_val moca-mu1 SH_INSTALLER_TOKEN)" == "$ptok" ]] ||
+  fail 'unsetting the file rotated the installer bearer or rolled the control plane'
+pass 'the same file again writes nothing and rolls nothing; unset later, no call and nothing rolled'
+
+# A changed file over the policy this script wrote last: written with no acknowledgement. The file
+# may also be `mocactl sbx policy --json` output: its "policy" is what is written.
+jq -c '{policy: (.quota.templates = 5), digest: "sha256:'"$(printf '0%.0s' {1..64})"'", record: "x"}' "$TMP/pol-wide.json" >"$TMP/pol-view.json"
+: >"$MOCK_STATE/policy-requests.log"
+run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-view.json" MOCK_WHOAMI=system:admin || fail "a changed file over our own policy failed: $(tail -3 "$TMP/out")"
+[[ "$(reqs)" == "moca-control-plane-1 GET /v1/policy"$'\n'"moca-control-plane-1 POST /v1/policy/dry-run?expect=$d1"$'\n'"moca-control-plane-1 PUT /v1/policy?expect=$d1" ]] || fail "the changed file: $(reqs)"
+[[ "$(stored)" == "$(jq -cS .policy "$TMP/pol-view.json")" ]] || fail 'the view file did not write its policy'
+d2="$(applied_digest)"
+[[ "$d2" != "$d1" && "$d2" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'the changed file did not update sbx-policy-applied'
+[[ "$(cm sbx-policy-applied SH_POLICY_APPLIED_BY)" == system:admin ]] || fail "sbx-policy-applied does not name who ran it: $(cm sbx-policy-applied SH_POLICY_APPLIED_BY)"
+pass 'a changed file over the policy this script wrote last is written as a compare-and-set, no acknowledgement, who ran it recorded; mocactl sbx policy --json output is taken'
+
+# Drift: an admin changed the stored policy through the API since (a quota override here). The
+# file does not silently replace it: refused, the diff shown, nothing written; SBX_ACK_POLICY=1
+# makes the file win, with a warning.
+jq -c '.quotaBySubject = {"github:7": {"templates": 9, "buildsQueued": 1, "active": 1}}' "$MOCK_STATE/cp-policy.json" >"$TMP/drift.json"
+cp "$TMP/drift.json" "$MOCK_STATE/cp-policy.json"
+: >"$MOCK_STATE/policy-requests.log"
+! run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" || fail 'a drifted policy was replaced without SBX_ACK_POLICY'
+grep -q 'template policy not written: the stored policy is not the one this script wrote last' "$TMP/out" &&
+  grep -q 'SBX_ACK_POLICY=1' "$TMP/out" && grep -q 'quotaBySubject' "$TMP/out" || fail "the drift refusal does not say why: $(tail -3 "$TMP/out")"
+grep -qF -- '-  "quotaBySubject": {' "$TMP/out" || fail 'the drift refusal does not show the override the file would drop'
+! reqs | grep -q PUT || fail 'the drift refusal wrote'
+[[ "$(jq -cS . "$MOCK_STATE/cp-policy.json")" == "$(jq -cS . "$TMP/drift.json")" && "$(applied_digest)" == "$d2" ]] ||
+  fail 'the drift refusal changed the policy or sbx-policy-applied'
+grep -q 'sbx-template-hosts' "$MOCK_STATE/applies.log" || fail 'the drift refusal came before the rest of the run was applied'
+run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" SBX_ACK_POLICY=1 || fail "SBX_ACK_POLICY=1 failed: $(tail -3 "$TMP/out")"
+grep -q 'WARNING: SBX_ACK_POLICY=1' "$TMP/out" || fail 'the acknowledged replacement is not warned'
+[[ "$(stored)" == "$(jq -cS . "$TMP/pol-wide.json")" && "$(applied_digest)" == "$d1" ]] || fail 'SBX_ACK_POLICY=1 did not write the file'
+pass 'a policy an admin changed since is refused with the diff (quota overrides named), nothing written; SBX_ACK_POLICY=1 writes the file, warned'
+
+# An existing store this script never wrote a policy to: the stored policy may be an admin's, so
+# the same acknowledgement is asked.
+pol_reset
+pvc_class moca-sbx-templates ''
+! run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" || fail 'an existing store was written without SBX_ACK_POLICY'
+grep -q 'has not written a policy to this template store before' "$TMP/out" || fail "the existing-store refusal does not say why: $(tail -2 "$TMP/out")"
+[[ ! -e "$MOCK_STATE/cp-policy.json" ]] || fail 'the existing-store refusal wrote'
+pass 'an existing store with no policy written by this script asks for SBX_ACK_POLICY, nothing written'
+
+# The control plane's dry run refuses the write: its verdict printed, no PUT tried, nothing written.
+pol_reset
+! run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" MOCK_DRY_STATUS=403 || fail 'a write the dry run refuses passed'
+grep -q "the control plane's dry run refuses it: 403 forbidden: widening the template policy needs an admin" "$TMP/out" ||
+  fail "the dry run's refusal is not printed: $(tail -2 "$TMP/out")"
+grep -qF '+    "registry.example.invalid"' "$TMP/out" || fail 'the dry run refusal came without the diff'
+[[ "$(reqs | grep -c POST)" == 1 ]] && ! reqs | grep -q PUT || fail "a write the dry run refused was tried: $(reqs)"
+[[ ! -e "$MOCK_STATE/cp-policy.json" && -z "$(applied_digest)" ]] || fail 'a dry run refusal changed the policy or sbx-policy-applied'
+# A control plane with no dry run (before 1.55.0): said, and the diff is the preview; the write goes on.
+pol_reset
+run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" MOCK_NO_DRY_RUN=1 || fail "no dry run route failed the run: $(tail -2 "$TMP/out")"
+grep -q 'this control plane has no dry run (before API 1.55.0)' "$TMP/out" || fail 'a missing dry run is not said'
+[[ "$(stored)" == "$(jq -cS . "$TMP/pol-wide.json")" ]] || fail 'with no dry run route, the file was not written'
+# What a trust removal would make private is printed from the dry run, before the write.
+pol_reset
+run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" MOCK_NARROWED='[{"template":"tpl-a","buildId":"b-1"}]' ||
+  fail "a narrowing dry run failed: $(tail -2 "$TMP/out")"
+grep -qx '  would be private: tpl-a build b-1' "$TMP/out" || fail "the dry run's narrowed builds are not printed: $(cat "$TMP/out")"
+pass "the control plane's dry run: a refusal stops the run before any PUT, with the diff and its reason; no dry run route (404) falls back to the diff; narrowed builds are printed"
+
+# The control plane refuses the PUT after an admitting dry run (it changed in between): nothing
+# written, its reason printed.
+pol_reset
+! run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" MOCK_PUT_STATUS=400 || fail 'a refused PUT passed'
+grep -q 'PUT /v1/policy answered 400 invalid_request: profiles.base.envelope.maxGuestMb' "$TMP/out" || fail "the refusal is not printed: $(tail -2 "$TMP/out")"
+[[ ! -e "$MOCK_STATE/cp-policy.json" && -z "$(applied_digest)" ]] || fail 'a refused PUT changed the policy or sbx-policy-applied'
+# No ready control-plane pod: refused, nothing called.
+pol_reset
+! run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" MOCK_NO_CP_POD=1 || fail 'no ready pod, yet the run passed'
+grep -q 'no ready moca-control-plane pod' "$TMP/out" && [[ -z "$(reqs)" ]] || fail "no ready pod: $(tail -2 "$TMP/out")"
+pass 'a PUT the control plane refuses, and no ready pod, fail the run with the reason, nothing written'

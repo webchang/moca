@@ -153,7 +153,7 @@ for k in SH_WORKER_TOKENS SH_WORKER_TOKEN_TTL_SECONDS; do
   [[ "$(cp_env "$k" | jq -r '.valueFrom.configMapKeyRef | "\(.name)/\(.key)/\(.optional)"')" == "sbx-settings/$k/true" ]] ||
     fail "$k must be read from sbx-settings, optional"
 done
-# The lease policy keys are optional: absent, the control plane's defaults apply (per-exec,lease, 1800 s).
+# The lease policy keys are optional: absent, the control plane's defaults apply (per-exec,lease,lease+processes, 1800 s).
 for k in SH_SANDBOX_MODES_ALLOWED SH_SANDBOX_IDLE_CEILING_S SH_SANDBOX_CACHE_DROP_CEILING_S; do
   [[ "$(cp_env "$k" | jq -r .valueFrom.configMapKeyRef.optional)" == true ]] ||
     fail "$k must be optional (the control plane defaults it)"
@@ -210,6 +210,15 @@ pass "the control plane's 443 egress excludes private, CGNAT and link-local rang
 [[ "$(obj Route sbx-api | jq -r '.metadata.annotations["haproxy.router.openshift.io/hsts_header"]')" == max-age=* ]] ||
   fail 'the API Route sends no HSTS header'
 pass 'the API Route is edge-terminated, to the control plane, refuses plain HTTP and sends HSTS'
+# The router's timeout on each Route (#1315): the API's outlasts the host agent's held wanted read
+# (up to 25 s plus the control plane's reads) and stays below the agent's curl --max-time 60; the
+# relay and exec tunnels keep their 5m idle limit.
+rto() { obj Route "$1" | jq -r '.metadata.annotations["haproxy.router.openshift.io/timeout"] // "none"'; }
+[[ "$(rto sbx-api)" == 45s ]] || fail "Route/sbx-api's router timeout is $(rto sbx-api), want 45s (above the held wanted read, below the agent's 60 s)"
+for r in sbx-exec moca-relay; do
+  [[ "$(rto "$r")" == 5m ]] || fail "Route/$r's router timeout is $(rto "$r"), want 5m"
+done
+pass "the API Route's router timeout is 45s; the exec and relay Routes' 5m"
 
 for r in moca-relay sbx-exec; do
   [[ "$(obj Route "$r" | jq -r .spec.tls.termination)" == passthrough ]] ||

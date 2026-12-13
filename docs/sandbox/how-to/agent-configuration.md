@@ -9,8 +9,15 @@ sidebar_position: 4
 
 `up` **merges** into these files and never overwrites what you have. If a value already there
 conflicts (say, a `sandbox` MCP server of your own), it stops before doing anything and names the
-file and key. An allow rule for a local tool in `.claude/settings.json` (`Bash(ls:*)`, say) is one:
-move it to `.claude/settings.local.json`, which `up` leaves alone, or delete it.
+file and key.
+
+An allow rule for a local tool in `.claude/settings.json` (`Bash(ls:*)`, say) contradicts the deny
+list `up` writes there, so `up` moves it to `.claude/settings.local.json`, where the deny list
+outranks it, and names each rule it moved. `mocactl sbx rm` moves the rules back, so the file is
+as it was. `.claude/settings.local.json` is merged into as the other files are: its other keys
+stay, a rule already there is not added twice, and a file that is not valid JSON stops `up` with
+nothing written. `mocactl sbx up --no-move-allow` stops on such a rule instead, as a conflict; so
+does Cortex mode, which writes no deny list (below).
 
 | File                                  | What `up` adds                                                                                                                                                                                                                                                                                                                                                                                                  |
 | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -21,6 +28,7 @@ move it to `.claude/settings.local.json`, which `up` leaves alone, or delete it.
 | `.pi/mcp.json`                        | `mcpServers.sandbox`: `mocactl sbx mcp` with `exposure: direct`, so Pi declares the sandbox's tools like its own. Pi reads the file only in a project it has been trusted for                                                                                                                                                                                                                                   |
 | `.pi/settings.json`                   | `defaultTools`: a `-name` modifier for each of Pi's local tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `powershell`), so none of them starts. Modifiers, not an empty list, because Pi merges an all-modifier `defaultTools` into the selection of `~/.pi/agent/settings.json`: a global list would survive `[]`, not `-name`                                                                  |
 | `CLAUDE.md`, `AGENTS.md`              | A block between `<!-- sbx:begin -->` and `<!-- sbx:end -->` telling the agent how the sandbox works (below)                                                                                                                                                                                                                                                                                                     |
+| `.claude/settings.local.json`         | Only the allow rules for local tools moved out of `.claude/settings.json` (above), appended to `permissions.allow`; nothing else, and nothing when there are none                                                                                                                                                                                                                                               |
 | `.sbx/`                               | `sandbox.json`, the binding (your sandbox's id and the service URL), and `agent-config.json`, the record of what `up` added. `.sbx/` is listed in `.git/info/exclude`, never in your `.gitignore`                                                                                                                                                                                                               |
 
 An older mocactl also denied `MultiEdit`, `LS` and `NotebookRead`, which current Claude Code does
@@ -69,10 +77,28 @@ nothing blocks the local tools.
 ## The first `claude` asks about the sandbox server
 
 Start Claude Code from the repository root, where `up` wrote `.mcp.json` and
-`.claude/settings.json`. On a fresh clone the first session asks about the server `up` wired
-up, despite the `enabledMcpjsonServers` entry above:
+`.claude/settings.json`. The first session asks whether you trust the folder, and names the
+permission the project pre-approves (`mcp__sandbox__*`):
 
+```text
+Quick safety check: Is this a project you created or one you trust?
+…
+⚠ This folder pre-approves 1 tool permission in .claude/settings.json: mcp__sandbox__*
+❯ No, exit
+  Yes, I trust this folder
 ```
+
+Select **Yes, I trust this folder**: the highlighted default exits. The trust lives in
+`~/.claude.json`, outside your working tree, so only your answer puts it there. With it, Claude
+Code 2.1.311 loads the `sandbox` server without asking more, because `up` lists it in
+`enabledMcpjsonServers`. Until you give it, Claude Code also ignores the project's allow rule, so
+a bare `claude -p` in an untrusted folder denies every sandbox call
+([Claude Code in scripts](connect-agents.md#in-scripts)). `mocactl sbx claude` passes the allow
+with `--allowedTools`, so a headless run through the launcher works there.
+
+An older Claude Code asks about the server as well:
+
+```text
 New MCP server found in this project: sandbox
 
   Use this MCP server
@@ -80,48 +106,32 @@ New MCP server found in this project: sandbox
 ❯ Continue without using this MCP server
 ```
 
-Choose **"Use this MCP server"**. The highlighted default is the last line, so pressing Enter
-declines, and declining writes `disabledMcpjsonServers: ["sandbox"]` into
-`.claude/settings.local.json`. Together with the local tools denied in `.claude/settings.json`
-that leaves the agent with no tools at all — and the marker suppresses the question on the next
-run, so the state is easy to mistake for a broken sandbox. `mocactl sbx doctor` reports it, with
-the recovery:
+Select **Use this MCP server**. Declining writes `disabledMcpjsonServers: ["sandbox"]` into
+`.claude/settings.local.json`, which, with the local tools denied, leaves the agent with no tools
+at all, and suppresses the question next time. `mocactl sbx doctor` reports it, with the fix:
 
-```
+```text
 Claude Code: .claude/settings.local.json disabledMcpjsonServers rejects the sandbox MCP server,
 so the agent has neither the sandbox's tools nor its own; delete .claude/settings.local.json
-(mocactl sbx up never writes it) and answer "Use this MCP server" the next time Claude Code asks
+(or only its disabledMcpjsonServers key, which mocactl sbx up never writes) and answer "Use this
+MCP server" the next time Claude Code asks
 ```
 
-`enabledMcpjsonServers` is necessary but not sufficient: Claude Code also asks you to trust the
-folder, and it suppresses the MCP question only once **both** hold. That trust lives in
-`~/.claude.json`, outside your working tree, and only your answer to the prompt puts it there —
-so a first session asks, whatever `up` writes. Accept the folder trust and the server once, and
-neither returns.
-
 Both answers are recorded against the directory you started `claude` **in**, while `.mcp.json` is
-found by searching upwards. Start Claude Code from the repository root, where `up` wrote the two
-files: from a subdirectory the server is still found and still asks, every session, because the
-approval you gave at the root does not apply there. Tracked as
-[#577](https://github.com/rossoctl/moca/issues/577).
+found by searching upwards, so start Claude Code from the repository root
+([#577](https://github.com/rossoctl/moca/issues/577)). The folder trust is inherited by
+subdirectories.
 
-**`mocactl sbx claude` asks none of this but the folder trust.** It passes the server with
-`--mcp-config` — flag-scoped, so Claude Code asks no approval and nothing is written anywhere,
-not even the `disabledMcpjsonServers` rejection a past decline left (the flag-scoped server is
-not the project-scoped one that key turns away) — and `--strict-mcp-config` keeps the
-project-scoped copy in `.mcp.json` from asking as well (Claude Code 2.1.246 or later skips that
-question; verified against 2.1.308, at the root, from a subdirectory, and over a past decline).
-The one question the flags cannot take away is the folder trust: a folder Claude Code has never
-trusted gets "Is this a project you created or one you trust?" once, whatever is passed, and
-its highlighted default exits — answer yes, nothing was lost, and it never returns (trust is
-recorded for the folder, so subdirectories inherit it, which is also why the launcher works
-from any directory). The trade: the session loads no MCP
-server but the sandbox's. Run `claude` yourself, answer the two questions once, and every later
-session started in the root has your own servers too and asks nothing. Neither flag affects
-the local tools: the launcher denies those with `--disallowed-tools`
-([First run](set-up.md)), so they stay off wherever it is started.
+`mocactl sbx claude` passes the server with `--mcp-config` and `--strict-mcp-config` instead: it
+asks only the folder trust, from any directory, and loads no MCP server but the sandbox's
+([Start it through mocactl](connect-agents.md#start-it-through-mocactl)). It also gets past an
+earlier decline: the flag-scoped server is not the project-scoped one that
+`disabledMcpjsonServers` turns away, and Claude Code 2.1.246 or later asks nothing about the
+project's copy under `--strict-mcp-config`.
 
-**To undo it**, delete the sandbox:
+## Undo it
+
+Delete the sandbox:
 
 ```bash
 mocactl sbx rm
@@ -133,7 +143,8 @@ removed the agent configuration sbx up added: .mcp.json, .claude/settings.json, 
 removed .sbx/ (the binding)
 ```
 
-`rm` takes back exactly what `up` added (a value you had before stays), then removes `.sbx/`.
+`rm` takes back exactly what `up` added (a value you had before stays), puts any allow rules it
+moved back in `.claude/settings.json`, then removes `.sbx/`.
 `mocactl sbx rm --keep-config` deletes the sandbox and leaves the configuration. **Pull first:**
 the sandbox's files go with it. `rm` checks, and refuses to delete a sandbox that holds work you
 have not pulled:

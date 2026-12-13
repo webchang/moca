@@ -13,8 +13,9 @@ sidebar_position: 2
   on `mocactl sbx create` or `up`, up to the deployment's maximum (30 days by default); it is set
   at create only. When it ends, the sandbox and its files are gone: pull before. `mocactl sbx list`
   shows each sandbox's expiry, `mocactl sbx get` its idle lifetime, and `mocactl sbx doctor` fails its sandbox check in the
-  last 24 hours. For a fresh sandbox, pull, `mocactl sbx rm`, then `mocactl sbx up` (an expired one
-  is removed with `mocactl sbx rm --force`, as its files can no longer be checked).
+  last 24 hours. For a fresh sandbox, pull, `mocactl sbx rm`, then `mocactl sbx up`. An expired one
+  stays in `mocactl sbx list` for the deployment's retention (14 days by default) until
+  `mocactl sbx rm` takes it off; `--include-deleted` still shows it.
 - **3 sandboxes per person** by default, and a total for the whole service. Each worktree or clone
   you run `up` in uses one.
 - **Delete and de-enrollment take effect within one token lifetime plus 30 s** (15 minutes by
@@ -24,17 +25,21 @@ sidebar_position: 2
   minutes at most). Your operator sets the token lifetime, from 5 to 60 minutes (15 by default),
   so no deployment runs one command for longer than 59 minutes. `run`'s `--timeout` defaults to,
   and is capped at, that: a larger `--timeout` is cut to it, with a note. A command still running
-  30 s after its token expires is cancelled. Split longer work into steps that each finish under
-  the cap and save their progress under `/workspace`
-  ([Long jobs](../how-to/work-with-a-sandbox.md#long-jobs)).
+  30 s after its token expires is cancelled. This cap holds in every mode. For a longer job, start
+  it as a tracked process in `lease+processes` mode, which outlives its command for up to 4 hours
+  plus the grace (below), or split it into steps that each finish under the cap and save their
+  progress under `/workspace`
+  ([Run a long job](../how-to/work-with-a-sandbox.md#run-a-long-job)).
 - **Only `/workspace` persists between commands** in the default `per-exec` mode. Each command runs
   in a VM of its own, removed when the command returns: `/tmp`, the home directory, installs
   outside `/workspace`, and every process, including one started with `&`, `nohup` or `setsid`,
   are gone by the next command. A [lease mode](../how-to/lease-mode.md) keeps the guest between
   commands: `lease` keeps its files, but still ends every process when its command ends;
   `lease+processes` also keeps the processes you start with `mocactl sbx proc start`, for 4 hours
-  by default plus up to 30 minutes' grace, and stays off until its security review is signed off. Your deployment may
-  allow neither.
+  from the start of the lease by default plus up to 30 minutes' grace, as long as a command
+  reaches the sandbox within each idle timeout (at most 30 minutes by default). Deployments allow
+  both lease modes by default from v0.13.0, but a sandbox stays `per-exec` until you pick one
+  (`mocactl sbx mode lease+processes`, or `create --mode`); your operator may allow neither.
 - **Install packages into `/workspace`.** The guest's root filesystem is read-only, so system
   package managers (`microdnf`, `dnf`) can't install anything in a sandbox. Python packages go
   into `/workspace` with pip, which the default image carries:
@@ -42,6 +47,21 @@ sidebar_position: 2
   or a venv under `/workspace`. A Node.js binary downloaded into `/workspace` runs too: the default
   image has the `libatomic` every official Node build needs. For anything that needs a system
   package, [make a template](../how-to/template-from-image.md) whose image has it.
+- **Templates you make** ([Make a template from a container image](../how-to/template-from-image.md)):
+  - Each active build costs its guest RAM (`guest_ram_mb`) plus 128 MiB of its owner's memory
+    allowance, whoever uses it. An activation over the allowance is refused, and at an allowance
+    of 0 a create is refused ([Your memory allowance](templates.md#your-memory-allowance)).
+  - An activation lease lasts 60 s to one day (by default, the longest idle limit of the hosts
+    that hold the build, or 1 hour when none reports one), and is renewed by activating again.
+  - A failed install of a build's worker is retried by its host, while the build is still wanted,
+    no sooner than 5 minutes after it failed.
+  - A build registered before the deployment turned template auto-install on never gets a worker
+    its host installs: retire it and create it again.
+  - A retired build's worker stops once no sandbox runs on it and no active Moca Pi session is
+    pinned to it, and its host removes the worker and its snapshot once 10 minutes have passed
+    since the build's last sandbox ended.
+  - A build is not queued again if its host's agent stops in the middle of building it: cancel it
+    (`mocactl sbx templates cancel ID --build B`) and create it again.
 - **Files over 12 MiB are not pushed** (`--max-file` sets another cap, sending a larger file in
   14 MiB pieces, one sandbox command each): `push` refuses and names them. Leave one out with
   `.git/info/exclude` (yours only) or `.gitignore` (shared); a tracked file is pushed even when

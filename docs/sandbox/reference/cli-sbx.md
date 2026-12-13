@@ -45,7 +45,7 @@ a repository's sandbox, in the order you use it:
                                                  combined control plane's SH_TEST_USERS, and the
                                                  shared secret in MOCA_TEST_USER_SECRET)
   mocactl sbx up [--template T] [--name N] [--include-secrets] [--max-push MiB] [--max-file MiB]
-                 [--no-agent-config] [--cortex] [--lifetime DURATION]
+                 [--no-agent-config] [--no-move-allow] [--cortex] [--lifetime DURATION]
                                                  in a git repository: create or reuse its sandbox,
                                                  push the working tree, bind it in .sbx/sandbox.json,
                                                  and point Claude Code, OpenCode, IBM Bob and Pi at
@@ -55,7 +55,11 @@ a repository's sandbox, in the order you use it:
                                                  opencode.json, .bob/settings.json, .bob/mcp.json,
                                                  .pi/mcp.json, .pi/settings.json, CLAUDE.md,
                                                  AGENTS.md; a value there that conflicts
-                                                 stops up before anything is done)
+                                                 stops up before anything is done, except an
+                                                 allow rule for a local tool in
+                                                 .claude/settings.json, which up moves to
+                                                 .claude/settings.local.json, where its deny
+                                                 list outranks it, and rm moves back)
                                                  (a reused sandbox with changes not yet pulled is
                                                  left unpushed, with a warning, and up exits 0)
                                                  (--template: a new sandbox's template, default
@@ -70,7 +74,9 @@ a repository's sandbox, in the order you use it:
                                                  --max-push: refuse a tree over MiB, default 256;
                                                  --max-file: refuse a file over MiB, default 12;
                                                  --no-agent-config:
-                                                 write no agent configuration, only push and bind)
+                                                 write no agent configuration, only push and bind;
+                                                 --no-move-allow: stop on such an allow rule
+                                                 instead of moving it)
                                                  (--cortex: Cortex v0.9.3+ blocks the local tools
                                                  instead of a deny list, so Claude Code loads the
                                                  project's CLAUDE.md; kept by later runs)
@@ -83,14 +89,17 @@ a repository's sandbox, in the order you use it:
                                                  one run (--mcp-config + --strict-mcp-config,
                                                  nothing written, no approval asked: the first
                                                  bare claude session's approval question is why
-                                                 this exists, #577; Claude Code still asks once
-                                                 whether you trust the folder. The session loads
-                                                 no MCP server but the sandbox's; run claude
-                                                 yourself for your own servers). Its local tools
-                                                 are denied (--disallowed-tools) from any
-                                                 directory, except in a repo up --cortex set up,
-                                                 where Cortex blocks them. Auto-memory is off
-                                                 in every mode (CLAUDE_CODE_DISABLE_AUTO_MEMORY=1)
+                                                 this exists, #577). Its tools are allowed
+                                                 (--allowedTools), so a headless claude -p run
+                                                 works in any folder, trusted or not; an
+                                                 interactive session still asks the folder-trust
+                                                 question once. The session loads no MCP server
+                                                 but the sandbox's; run claude yourself for your
+                                                 own servers. Its local tools are denied
+                                                 (--disallowed-tools) from any directory,
+                                                 except in a repo up --cortex set up, where
+                                                 Cortex blocks them. Auto-memory is off in every
+                                                 mode (CLAUDE_CODE_DISABLE_AUTO_MEMORY=1)
   mocactl sbx codex [-- CODEX_ARGS ...]          run Codex CLI on this sandbox's MCP tools, for one
                                                  run (-c, nothing written: Codex reads no
                                                  project-local config, so up cannot configure it).
@@ -114,9 +123,12 @@ a repository's sandbox, in the order you use it:
                                                  any size, sent in 14 MiB parts and written to PATH
                                                  whole; a refusal before start: retried, 75, as
                                                  run's; --sandbox: the sandbox to write to)
+  mocactl sbx status [--sandbox SANDBOX]         the files the sandbox has changed since the last
+                                                 pull, with their line counts (changes nothing;
+                                                 --sandbox: the sandbox to look at)
   mocactl sbx pull [--apply] [-o FILE]           the sandbox's changes as a patch, on stdout or in
-                                                 FILE (--apply: apply it here, then advance the
-                                                 sandbox's baseline)
+                                                 FILE (--apply: apply it here, list the files it
+                                                 changed, then advance the sandbox's baseline)
   mocactl sbx push [--force] [--include-secrets] [--max-push MiB] [--max-file MiB]
                                                  push the working tree again
                                                  (refused while the sandbox has changes not yet
@@ -126,15 +138,17 @@ a repository's sandbox, in the order you use it:
                                                  --max-file: refuse a file over MiB, default 12)
   mocactl sbx list [--all] [--include-deleted] [--json]
                                                  your sandboxes (--all: everyone's; admins only;
-                                                 --include-deleted: also those ended by sbx rm)
+                                                 --include-deleted: also those sbx rm ended or
+                                                 dismissed)
   mocactl sbx doctor [--sandbox SANDBOX] [--json]
                                                  check login, sandbox, agent config, exec and recent
                                                  calls (exit 0 when every check passes, else 1;
                                                  --sandbox: the sandbox to check)
   mocactl sbx rm [SANDBOX] [--keep-config] [--force] [--json]
-                                                 delete a sandbox (its lease ended first); for the
-                                                 bound one, also take back the agent configuration
-                                                 sbx up added, and .sbx/ (unless --keep-config)
+                                                 delete a sandbox (its lease ended first), or take
+                                                 an expired one off sbx list; for the bound one,
+                                                 also take back the agent configuration sbx up
+                                                 added, and .sbx/ (unless --keep-config)
                                                  (refused while the sandbox has changes not yet
                                                  pulled, unless --force, or when that cannot be
                                                  checked)
@@ -167,10 +181,14 @@ a sandbox by hand: create one, its lease and processes, a direct client:
                                                  14d, 90m or seconds; at least 1 h) without use
                                                  (default: the deployment's, 7 d; at most its
                                                  maximum, 30 d by default)
-  mocactl sbx get [SANDBOX] [--json]             a sandbox's mode, epoch, idle timeout and cache
-                                                 drop, and its
-                                                 lease's state (a lease mode the worker has not
-                                                 taken yet is sent again)
+  mocactl sbx get [SANDBOX] [--json]             a sandbox's name, owner, template, build (the
+                                                 one it was created from, with that build's memory
+                                                 and vCPUs), state and times; its mode; its epoch
+                                                 (raised by each accepted mode change, so the
+                                                 worker can tell it has the latest); its idle
+                                                 timeout and cache drop (always shown, used only
+                                                 in a lease mode); and its lease's state (a lease
+                                                 mode the worker has not taken yet is sent again)
   mocactl sbx mode per-exec|lease|lease+processes [SANDBOX] [--idle-timeout S] [--cache-drop S]
                                                  change the sandbox's mode (an upgrade only from a
                                                  terminal; --idle-timeout: the lease's S idle
@@ -246,6 +264,26 @@ templates: what a sandbox is created from:
                                                  egress, gate record, rules), what each rule means,
                                                  image registries, quotas; --verbose adds its digest
                                                  and provenance record
+  mocactl sbx policy apply --file F [--expect DIGEST] [--dry-run | --yes] [--json]
+                                                 set the whole policy from --file F: the output of
+                                                 `sbx policy --json`, edited (its digest is the
+                                                 one read), or the bare policy with --expect
+                                                 DIGEST. Prints what changes, field by field, then
+                                                 the control plane's dry run of the write: would
+                                                 apply (with the builds it would make private) or
+                                                 refused, with its message (exit 1). Neither
+                                                 stores or changes the policy or adds an audit
+                                                 entry (a deployment that has never stored a
+                                                 policy records the default on its first read,
+                                                 as GET /v1/policy does). --dry-run stops there;
+                                                 without --yes no policy is stored. With --yes,
+                                                 writes only if the
+                                                 policy is still the one read (exit 1, nothing
+                                                 written, if it changed), then prints the new
+                                                 digest and record and the builds a removed trust
+                                                 made private. A control plane without the dry run
+                                                 gets the field-by-field preview alone, with a
+                                                 note (admins only)
   mocactl sbx hosts [--json]                     per KVM host: active slots, start line, memory
                                                  headroom and floor, idle grace, disk
   mocactl sbx templates create --spec F [--spec F ...] [--id ID] [--image REF] [--profile P]
@@ -360,7 +398,7 @@ admins only:
                                                  written only if still none: prints old -> new;
                                                  the others go on after a failed one; exit 1 if
                                                  one was not written (admins only)
-  mocactl sbx templates quota TARGET [--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] [--json]
+  mocactl sbx templates quota TARGET [--templates N] [--builds-queued N] [--active N] [--owned N] [--memory-mib N] [--sandboxes N] [--json]
   mocactl sbx templates quota TARGET --clear [--json]
                                                  set a subject's template quotas (--templates: the
                                                  templates it owns with a build registered or on
@@ -374,10 +412,15 @@ admins only:
                                                  template ids it may own in any status.
                                                  --memory-mib: the memory its personal templates'
                                                  active builds may hold (0: it may not make
-                                                 templates). One flag is enough: a counter left
-                                                 out keeps the target's (a new override copies the
-                                                 default's templates, builds-queued and active; to
-                                                 return one subject's owned or memory-mib to the
+                                                 templates). --sandboxes: the live sandboxes it
+                                                 may hold at once, at most the deployment's
+                                                 per-user cap (sandbox.maxPerSubject); 0 allows no
+                                                 live sandbox, and unset falls to the default or
+                                                 the setting. One flag is
+                                                 enough: a counter left out keeps the target's (a
+                                                 new override copies the default's templates,
+                                                 builds-queued and active; to return one
+                                                 subject's owned, memory-mib or sandboxes to the
                                                  default, --clear, then set the quota again).
                                                  Reads, then writes only if unchanged since the
                                                  read: prints old -> new; exit 1, nothing written,
@@ -402,6 +445,9 @@ admins only:
                                                  changed between its read and its write)
 --record F (every command that calls the API but token, login, logout and credentials): one
 NDJSON line per HTTP attempt appended to F (0600), with no token, host or free text in it.
+MOCACTL_DEBUG=http (every command): each HTTP call's method, URL, status and time on stderr, with
+no header or body; stdout (--json too) is unchanged. A call made again within one command ends in
+[try N], counted per run: the same command run twice starts again at 1.
 Every command's sandbox commands are also recorded in the flight recorder,
 <state dir>/sbx/<id>.log (0600): one line per attempt (req_id, start, ms, exit, outcome, the
 output byte counts, a failure's gRPC status and wire code; never the command or its output), per

@@ -73,11 +73,15 @@ import {
   policyDigest,
   policyProblems,
   policyWriteProblems,
+  profileRuleDescriptions,
   QUOTA_KEYS,
   quotaFor,
   registryHash,
+  sandboxCapFor,
+  sandboxCapProblems,
   TEMPLATE_ID_RE,
   type MemoryAllowance,
+  type SandboxCap,
   type Policy,
   type PolicyStore,
   type Profile,
@@ -203,6 +207,7 @@ function sandboxBody(v: SandboxView, cfg: SandboxConfig) {
     createdAt: v.createdAt,
     expiresAt: v.expiresAt,
     terminatedAt: v.terminatedAt ?? null,
+    dismissedAt: v.dismissedAt ?? null,
     labels: v.labels,
     mode: v.mode,
     idleTimeoutS: v.idleTimeoutS,
@@ -1823,6 +1828,9 @@ function hostsBlock(deps: CpDeps, f: ReadinessFacts) {
       id,
       active: { limit: h.limits.activeLimit, used: used.get(id) ?? 0 },
       idleLimitSeconds: h.limits.idleLimitSeconds,
+      // An admin narrowed this host's limits (#1210): the values above are the narrowed ones;
+      // GET /v1/hosts shows what the host reported beside them.
+      ...(deps.hosts?.narrowing(id) ? { narrowed: true } : {}),
       disk: { freeGb: h.limits.diskFreeGb, floorGb: h.limits.diskFloorGb },
       ...(memory ? { memory } : {}),
       ...(start ? { start } : {}),
@@ -2537,7 +2545,8 @@ const sameQuota = (a: Policy['quota'] | null, b: Policy['quota'] | null): boolea
       a.buildsQueued === b.buildsQueued &&
       a.active === b.active &&
       a.owned === b.owned &&
-      a.memoryMib === b.memoryMib;
+      a.memoryMib === b.memoryMib &&
+      a.sandboxes === b.sandboxes;
 
 /** POST /v1/templates/{id}/retire (§5.1): every build of the template not yet retired. */
 async function retireTemplate(ctx: RequestCtx, deps: CpDeps) {
@@ -3452,21 +3461,28 @@ export interface QuotaView {
     source: MemoryAllowance['source'];
     charged: Charge[];
   } | null;
-  sandboxes?: { limit: number; used: number };
+  sandboxes?: { limit: number; used: number; source: SandboxCap['source'] };
 }
 
 /**
- * SBX0's live-sandbox cap and `sub`'s live sandboxes: shown where it applies (the sandbox
- * profile), so a client sees it before a create is refused by it; undefined elsewhere.
+ * SBX0's live-sandbox cap for `sub` and its live sandboxes: shown where it applies (the sandbox
+ * profile), so a client sees it before a create is refused by it; undefined elsewhere. The cap is
+ * the one a create enforces (#1208): `sub`'s quota `sandboxes` under `pol`, else the default's,
+ * within the deployment's SH_SANDBOX_MAX_PER_SUBJECT; without a policy, that setting alone.
  */
 export async function liveSandboxCap(
   deps: CpDeps,
   sub: string,
-): Promise<{ limit: number; used: number } | undefined> {
+  pol?: Policy,
+): Promise<QuotaView['sandboxes']> {
   if (!deps.config.sandbox || !deps.sandboxes) return undefined;
   const nowS = seconds(deps);
   const live = (await deps.sandboxes.listByOwner(sub, nowS)).filter((r) => isLive(r, nowS));
-  return { limit: deps.config.sandbox.maxPerSubject, used: live.length };
+  const ceiling = deps.config.sandbox.maxPerSubject;
+  const cap: SandboxCap = pol
+    ? sandboxCapFor(pol, sub, ceiling)
+    : { limit: ceiling, source: 'settings' };
+  return { limit: cap.limit, used: live.length, source: cap.source };
 }
 
 /**
@@ -3495,7 +3511,7 @@ export async function quotaView(deps: CpDeps, sub: string, pol: Policy): Promise
       charged,
     };
   }
-  const sandboxes = await liveSandboxCap(deps, sub);
+  const sandboxes = await liveSandboxCap(deps, sub, pol);
   return {
     subject: sub,
     templates: { limit: quota.templates, used: u.templates },
@@ -3508,6 +3524,140 @@ export async function quotaView(deps: CpDeps, sub: string, pol: Policy): Promise
     ownedSource: ownedSource(pol, sub),
     memory,
     ...(sandboxes ? { sandboxes } : {}),
+  };
+}
+
+/**
+ * `PUT /v1/policy` (`dryRun` false) and `POST /v1/policy/dry-run` (`dryRun` true, #1206): one
+ * path, so a dry run makes every check the write makes, in its order (the admin role, validation,
+ * `expect`'s form, then under the policy lock the compare-and-set, the live-sandbox caps within
+ * the deployment's (#1208), the widening check and the system-wide trust check) and refuses
+ * exactly as the write would. Past the checks the write stores the policy, records it and audits
+ * it; the dry run does none of these, and answers the digest the write would produce and the
+ * builds it would narrow to private.
+ */
+async function writePolicy(ctx: RequestCtx, deps: CpDeps, dryRun: boolean) {
+  const p = requireEnrolled(ctx, deps);
+  if (!isAdmin(p)) throw new CpError('forbidden', 'setting the policy requires the admin role');
+  const store = policyStore(deps);
+  // policyWriteProblems: policyProblems, and the checks a new policy must pass that a stored one
+  // need not (a profile requiring X15 sets envelope.exact, #1081; envelope.exact within the
+  // profile's maximums, #1206).
+  const bad = policyWriteProblems(ctx.body);
+  if (bad.length) throw new CpError('invalid_request', bad.join('; '));
+  // A compare-and-set (`?expect=`, the `digest` GET /v1/policy answered): the policy is written
+  // only if it is still the one the client read, else 409 policy_changed with nothing written or
+  // recorded, so a quota or policy another admin wrote meanwhile is never replaced unseen.
+  // Without it, the policy is stored as sent.
+  const expectRaw = ctx.query.get('expect');
+  if (expectRaw !== null && !/^sha256:[0-9a-f]{64}$/.test(expectRaw))
+    throw new CpError('invalid_request', "expect must be a policy digest, 'sha256:<64 hex>'");
+  // The check and the write are one step (policyLock): a PUT built from an older policy can't
+  // pass the widening check against it and then land after a settings admin's narrowing,
+  // re-adding the trust that removed.
+  const { policy, record, narrowed } = await policyLock(store).run('policy', async () => {
+    const before = (await store.current()).policy;
+    const now = policyDigest(before);
+    if (expectRaw !== null && expectRaw !== now)
+      throw new CpError(
+        'policy_changed',
+        'the policy changed since it was read: nothing written; read it again, then write',
+        undefined,
+        { digest: now },
+      );
+    // The live-sandbox caps (#1208) within the deployment's, as PUT /v1/quota checks them: after
+    // the compare-and-set, so they are checked against the policy the client read.
+    if (deps.config.sandbox) {
+      const over = sandboxCapProblems(
+        ctx.body as Policy,
+        before,
+        deps.config.sandbox.maxPerSubject,
+      );
+      if (over.length) throw new CpError('invalid_request', over.join('; '));
+    }
+    // Widening what the policy trusts is the same kind of act as widening access (enrollment and
+    // roles spec, decision 1): an admin by an API grant may narrow the policy and change its
+    // quotas, but adding a trusted gate record, a registry or a repository needs an admin named
+    // in the settings. Without a members store every admin is one.
+    const widened = policyWidens(before, ctx.body as Policy, ownRegistryHashes(deps));
+    if (widened.length && deps.members && !deps.members.bootstrap.admins.includes(p.sub))
+      throw new CpError(
+        'forbidden',
+        `widening ${widened.join(', ')} requires an admin named in the settings (SH_ADMIN_SUBJECTS)`,
+      );
+    // Self-attestation: a record whose trust this removes narrows its deployment-visible
+    // templates to private on read. Name each narrowed build in the policy record, so nothing is
+    // silent. The policy itself is what the admin sent, every field kept as sent.
+    const was = new Set(before.trustedGateRecords);
+    const after = new Set((ctx.body as Policy).trustedGateRecords);
+    // A system-wide template stays deployment-visible and deployment-attested, as its promotion
+    // required (#1168): a trust removal that would make one of its builds self-attested would
+    // leave it private in effect while charged to nobody. Refused, nothing written: demote it
+    // first.
+    if ([...was].some((g) => !after.has(g)) && deps.templates) {
+      const pinned = (await deps.templates.list())
+        .filter(
+          (d) =>
+            d.systemWide === true &&
+            d.builds.some(
+              (x) =>
+                REUSABLE.has(x.status) &&
+                attestationOf(x, was) !== 'self' &&
+                attestationOf(x, after) === 'self',
+            ),
+        )
+        .map((d) => d.id)
+        .sort();
+      if (pinned.length)
+        throw new CpError(
+          'system_wide',
+          `removing that trust would make system-wide template${pinned.length > 1 ? 's' : ''} ` +
+            `${pinned.join(', ')} self-attested: demote ${pinned.length > 1 ? 'them' : 'it'} first`,
+          undefined,
+          { templates: pinned },
+        );
+    }
+    const narrowed: { template: string; buildId: string }[] = [];
+    if ([...was].some((g) => !after.has(g)) && deps.templates)
+      for (const d of await deps.templates.list())
+        if (effectiveVisibility(d, was) === 'deployment')
+          for (const x of d.builds)
+            if (
+              x.status === 'registered' &&
+              attestationOf(x, was) === 'deployment' &&
+              attestationOf(x, after) === 'self'
+            )
+              narrowed.push({ template: d.id, buildId: x.buildId });
+    // A dry run stops here, every check made: the sent policy is not stored, recorded or audited.
+    // (On a deployment that has never stored one, store.current() above recorded the default, as
+    // GET's does.)
+    if (dryRun) return { policy: ctx.body as Policy, record: undefined, narrowed };
+    const set = await store.set(
+      ctx.body as Policy,
+      p.sub,
+      narrowed.length ? { narrowed } : undefined,
+    );
+    return { ...set, narrowed };
+  });
+  if (dryRun)
+    return {
+      status: 200,
+      body: {
+        dryRun: true,
+        policy,
+        digest: policyDigest(policy),
+        ...(narrowed.length ? { narrowed } : {}),
+      },
+    };
+  await auditBestEffort(deps, 'policy_set', 'policy', { subject: p.sub, decision: 'policy_set' });
+  return {
+    status: 200,
+    body: {
+      policy,
+      digest: policyDigest(policy),
+      record,
+      ...(narrowed.length ? { narrowed } : {}),
+    },
   };
 }
 
@@ -3586,11 +3736,18 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     requireReader(ctx, deps.config);
     const { policy, record } = await policyStore(deps).current();
     // The general-gate schema rides along, so a client's dry run applies X1.offline as this
-    // deployment does.
+    // deployment does. So do the rules a profile can require, each with what it means (#1131):
+    // beside the policy, not in it, so its digest is unchanged.
     const gateRecordSchema = deps.config.sandbox?.gateRecordSchema ?? DEFAULT_GATE_RECORD_SCHEMA;
     return {
       status: 200,
-      body: { policy, digest: policyDigest(policy), record, gateRecordSchema },
+      body: {
+        policy,
+        digest: policyDigest(policy),
+        record,
+        gateRecordSchema,
+        rules: profileRuleDescriptions(),
+      },
     };
   },
 
@@ -3606,6 +3763,7 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       stored: deps.policy !== undefined && deps.provenance !== undefined,
       ...(cur ? { policy: cur.policy } : {}),
       hosts: deps.hosts?.all() ?? [],
+      ...(deps.hostLimits ? { hostLimits: deps.hostLimits.all() } : {}),
     });
     return {
       status: 200,
@@ -3617,106 +3775,8 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     };
   },
 
-  putPolicy: async (ctx, deps) => {
-    const p = requireEnrolled(ctx, deps);
-    if (!isAdmin(p)) throw new CpError('forbidden', 'setting the policy requires the admin role');
-    const store = policyStore(deps);
-    // policyWriteProblems: policyProblems, and the checks a new policy must pass that a stored one
-    // need not (a profile requiring X15 sets envelope.exact, #1081; envelope.exact within the
-    // profile's maximums, #1206).
-    const bad = policyWriteProblems(ctx.body);
-    if (bad.length) throw new CpError('invalid_request', bad.join('; '));
-    // A compare-and-set (`?expect=`, the `digest` GET /v1/policy answered): the policy is written
-    // only if it is still the one the client read, else 409 policy_changed with nothing written or
-    // recorded, so a quota or policy another admin wrote meanwhile is never replaced unseen.
-    // Without it, the policy is stored as sent.
-    const expectRaw = ctx.query.get('expect');
-    if (expectRaw !== null && !/^sha256:[0-9a-f]{64}$/.test(expectRaw))
-      throw new CpError('invalid_request', "expect must be a policy digest, 'sha256:<64 hex>'");
-    // The check and the write are one step (policyLock): a PUT built from an older policy can't
-    // pass the widening check against it and then land after a settings admin's narrowing,
-    // re-adding the trust that removed.
-    const { policy, record, narrowed } = await policyLock(store).run('policy', async () => {
-      const before = (await store.current()).policy;
-      const now = policyDigest(before);
-      if (expectRaw !== null && expectRaw !== now)
-        throw new CpError(
-          'policy_changed',
-          'the policy changed since it was read: nothing written; read it again, then write',
-          undefined,
-          { digest: now },
-        );
-      // Widening what the policy trusts is the same kind of act as widening access (enrollment and
-      // roles spec, decision 1): an admin by an API grant may narrow the policy and change its
-      // quotas, but adding a trusted gate record, a registry or a repository needs an admin named
-      // in the settings. Without a members store every admin is one.
-      const widened = policyWidens(before, ctx.body as Policy, ownRegistryHashes(deps));
-      if (widened.length && deps.members && !deps.members.bootstrap.admins.includes(p.sub))
-        throw new CpError(
-          'forbidden',
-          `widening ${widened.join(', ')} requires an admin named in the settings (SH_ADMIN_SUBJECTS)`,
-        );
-      // Self-attestation: a record whose trust this removes narrows its deployment-visible
-      // templates to private on read. Name each narrowed build in the policy record, so nothing is
-      // silent. The policy itself is what the admin sent, every field kept as sent.
-      const was = new Set(before.trustedGateRecords);
-      const after = new Set((ctx.body as Policy).trustedGateRecords);
-      // A system-wide template stays deployment-visible and deployment-attested, as its promotion
-      // required (#1168): a trust removal that would make one of its builds self-attested would
-      // leave it private in effect while charged to nobody. Refused, nothing written: demote it
-      // first.
-      if ([...was].some((g) => !after.has(g)) && deps.templates) {
-        const pinned = (await deps.templates.list())
-          .filter(
-            (d) =>
-              d.systemWide === true &&
-              d.builds.some(
-                (x) =>
-                  REUSABLE.has(x.status) &&
-                  attestationOf(x, was) !== 'self' &&
-                  attestationOf(x, after) === 'self',
-              ),
-          )
-          .map((d) => d.id)
-          .sort();
-        if (pinned.length)
-          throw new CpError(
-            'system_wide',
-            `removing that trust would make system-wide template${pinned.length > 1 ? 's' : ''} ` +
-              `${pinned.join(', ')} self-attested: demote ${pinned.length > 1 ? 'them' : 'it'} first`,
-            undefined,
-            { templates: pinned },
-          );
-      }
-      const narrowed: { template: string; buildId: string }[] = [];
-      if ([...was].some((g) => !after.has(g)) && deps.templates)
-        for (const d of await deps.templates.list())
-          if (effectiveVisibility(d, was) === 'deployment')
-            for (const x of d.builds)
-              if (
-                x.status === 'registered' &&
-                attestationOf(x, was) === 'deployment' &&
-                attestationOf(x, after) === 'self'
-              )
-                narrowed.push({ template: d.id, buildId: x.buildId });
-      const set = await store.set(
-        ctx.body as Policy,
-        p.sub,
-        narrowed.length ? { narrowed } : undefined,
-      );
-      return { ...set, narrowed };
-    });
-    await auditBestEffort(deps, 'policy_set', 'policy', { subject: p.sub, decision: 'policy_set' });
-    return {
-      status: 200,
-      body: {
-        policy,
-        digest: policyDigest(policy),
-        record,
-        ...(narrowed.length ? { narrowed } : {}),
-      },
-    };
-  },
+  putPolicy: (ctx, deps) => writePolicy(ctx, deps, false),
+  dryRunPolicy: (ctx, deps) => writePolicy(ctx, deps, true),
 
   /**
    * Admin quotas (§5.2): `PUT /v1/quota/default` sets the deployment default, `PUT
@@ -3778,9 +3838,9 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const change = (cur: Policy): Policy => {
       next = { ...cur, quotaBySubject: { ...(cur.quotaBySubject ?? {}) } };
       // A counter the body leaves out (§5.1): templates, buildsQueued and active keep the target's
-      // override's, else, for a subject with no override yet, the default's. owned and memoryMib
-      // keep the target's own only, so a new override never copies the default's: they go on
-      // falling back to it.
+      // override's, else, for a subject with no override yet, the default's. owned, memoryMib and
+      // sandboxes keep the target's own only, so a new override never copies the default's: they
+      // go on falling back to it.
       const target = isDefault ? cur.quota : cur.quotaBySubject?.[subject];
       const fill = (b: Partial<Policy['quota']>): Policy['quota'] => {
         const base = target ?? cur.quota;
@@ -3789,12 +3849,14 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
           k in b ? b[k] : from[k];
         const owned = or('owned', target);
         const memoryMib = or('memoryMib', target);
+        const sandboxes = or('sandboxes', target);
         return {
           templates: or('templates', base) as number,
           buildsQueued: or('buildsQueued', base) as number,
           active: or('active', base) as number,
           ...(owned !== undefined ? { owned } : {}),
           ...(memoryMib !== undefined ? { memoryMib } : {}),
+          ...(sandboxes !== undefined ? { sandboxes } : {}),
         };
       };
       if (isDefault) {
@@ -3812,6 +3874,10 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         );
       if (Object.keys(next.quotaBySubject!).length === 0) delete next.quotaBySubject;
       const bad = policyProblems(next);
+      // A live-sandbox cap (#1208) stays within the deployment's: SH_SANDBOX_MAX_PER_SUBJECT is the
+      // most any user may have, and only the operator raises it.
+      if (!bad.length && deps.config.sandbox)
+        bad.push(...sandboxCapProblems(next, cur, deps.config.sandbox.maxPerSubject));
       if (bad.length) throw new CpError('invalid_request', bad.join('; '));
       return next;
     };
@@ -3981,18 +4047,16 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
           // the workspace's epoch known (spec §8.2), which the client sends right after create.
           modeEpoch: mode === 'per-exec' ? 0 : 1,
         };
+        // The caller's live-sandbox cap (#1208): its quota's `sandboxes`, else the default's,
+        // within the deployment's SH_SANDBOX_MAX_PER_SUBJECT; that setting alone without a policy.
+        const perSubject = deps.policy
+          ? sandboxCapFor((await deps.policy.current()).policy, p.sub, cfg.maxPerSubject).limit
+          : cfg.maxPerSubject;
         const outcome = await createUnlessEnded(deps, template, () =>
-          store.create(
-            rec,
-            { perSubject: cfg.maxPerSubject, total: cfg.maxTotal, retentionS: cfg.retentionS },
-            now,
-          ),
+          store.create(rec, { perSubject, total: cfg.maxTotal, retentionS: cfg.retentionS }, now),
         );
         if (outcome === 'quota_subject') {
-          throw new CpError(
-            'quota_exceeded',
-            `at most ${cfg.maxPerSubject} live sandboxes per user`,
-          );
+          throw new CpError('quota_exceeded', `at most ${perSubject} live sandboxes per user`);
         }
         if (outcome === 'quota_total') {
           throw new CpError('quota_exceeded', 'the sandbox service is at capacity');
@@ -4094,11 +4158,32 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       await deps.egress?.expireAt(rec.id, now + cfg.retentionS);
       await sandboxEnded(deps, rec, ctx.principal!.sub, 'deleted', now);
     }
+    // The owner's delete of an expired sandbox dismisses it from their list; `reason` stays
+    // `expired`. An admin's delete of someone else's leaves the owner's list as it is.
+    let last = outcome === 'deleted' ? { ...rec, deletedAt: now } : rec;
+    if (outcome === 'already' && rec.owner === ctx.principal!.sub && rec.deletedAt === undefined) {
+      const dismissed = await store.markDismissed(rec.id, now);
+      if (dismissed) {
+        if (dismissed.set) await audit(deps, ctx.principal!.sub, rec.id, 'sandbox_dismissed');
+        last = dismissed.record;
+      } else {
+        // A concurrent delete ended it after the read (not expired: nothing to dismiss), or
+        // retention purged it: answer as it reads now.
+        const fresh = await store.get(rec.id, now);
+        if (!fresh) throw new CpError('sandbox_not_found', 'no such sandbox');
+        last = fresh;
+      }
+    }
     // Idempotent: a second delete, or a delete after expiry, reports how it actually ended.
-    const ended = viewOf(outcome === 'deleted' ? { ...rec, deletedAt: now } : rec, now);
+    const ended = viewOf(last, now);
     return {
       status: 200,
-      body: { id: rec.id, state: 'terminated', reason: ended.reason ?? 'deleted' },
+      body: {
+        id: rec.id,
+        state: 'terminated',
+        reason: ended.reason ?? 'deleted',
+        dismissedAt: last.dismissedAt ?? null,
+      },
     };
   },
 

@@ -20,6 +20,90 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.57.0
+
+Host limits the control plane may narrow, placement first
+([#1210](https://github.com/rossoctl/moca/issues/1210)). Additive:
+
+- `GET /v1/hosts` (any admin) lists the template hosts: every host in SH_TEMPLATE_HOSTS, every
+  host that reported, every host with a narrowing. Each is
+  `{id, configured, reportedAt, reported, limits, effective}`: the limits of its last inventory,
+  an admin's narrowing, and what placement uses. A configured host that never reported is listed
+  too, with `reportedAt`, `reported` and `effective` null.
+- `PUT /v1/hosts/{host}/limits` (any admin) sets a host's narrowing:
+  `{activeLimit?, idleLimitSeconds?, autoInstall?: false}`, the whole of it as sent. Placement and
+  preemption use min(reported `activeLimit`, `activeLimit`); a lease's default length on the host,
+  and the hold a pinned session's turn keeps, use at most `idleLimitSeconds` (a host reporting none
+  has 3600); `autoInstall: false` offers the host no auto-install. A narrowing never raises a
+  host's own limit and never turns anything on. Lifting one (a higher value, a key dropped,
+  `autoInstall` no longer false) needs an admin named in SH_ADMIN_SUBJECTS.
+- `DELETE /v1/hosts/{host}/limits` clears it (a lift: a settings admin).
+- The three routes take #1295's operator flavor, as `/v1/policy` and `/v1/quota` do: an admin's
+  API token or the installer bearer (`installerToken`). The installer counts as a settings admin,
+  so it can lift a narrowing while the identity provider is down; an admin by an API grant can
+  only narrow.
+- Nothing is sent to the host agent, and running workers are not stopped. A narrowing takes
+  effect at once and is kept in the template store (`hosts.json` in SH_PROVENANCE_DIR); each change
+  is a `host` record on a new `hosts` provenance stream and an audit line (`host_limits_set`,
+  `host_limits_cleared`). Without a template store the writes answer `400 invalid_request`.
+- The `hosts` block of `GET /v1/templates` (`mocactl sbx hosts`) shows the narrowed values, with
+  `narrowed: true` on a narrowed host. `GET /v1/admin/settings` keeps `host.{id}.activeLimit` and
+  `host.{id}.agentInstall` as the host reported them, and adds `host.{id}.limits` (source
+  `store:hosts.json`) for each narrowed host.
+
+## 1.56.0
+
+A per-user live-sandbox cap, within the deployment's
+([#1208](https://github.com/rossoctl/moca/issues/1208)). Additive:
+
+- A template quota (`Quota`, `QuotaWrite`) may hold `sandboxes`: the live sandboxes a subject may
+  hold at once, on the sandbox profile. Set it for everyone with `PUT /v1/quota/default` or for one
+  subject with `PUT /v1/quota/{subject}` (`mocactl sbx templates quota TARGET --sandboxes N`), as
+  the other counters; any admin may. 0 allows no live sandbox. It is optional, and unset is not 0:
+  an override without it has the default's, and with neither the deployment's
+  `SH_SANDBOX_MAX_PER_SUBJECT` applies, as before.
+- `SH_SANDBOX_MAX_PER_SUBJECT` stays the most any user may have: `PUT /v1/quota/{subject}` and
+  `PUT /v1/policy` refuse a `sandboxes` above it (`400 invalid_request`), and
+  `POST /v1/policy/dry-run` refuses it as the PUT would. The policy write checks it after the
+  compare-and-set, so a stale `expect` is still `409 policy_changed`. A value stored before the
+  operator lowered the setting reads as the setting and does not block other writes.
+- `POST /v1/sandboxes` enforces the caller's cap, with the same refusal as before (`quota_exceeded`,
+  `at most N live sandboxes per user`, with the caller's N).
+- `GET /v1/quota`'s `sandboxes` adds `source`: `subject`, `default` or `settings`.
+- `GET /v1/me/settings` adds `quota.sandboxes` (`{limit, used}`, the cap a create enforces, with
+  its source). `sandbox.maxPerSubject` now answers the deployment's ceiling with the caller's use;
+  without an override or a default `sandboxes`, the two are the same number.
+
+## 1.55.0
+
+Dismissing an expired sandbox ([#1222](https://github.com/rossoctl/moca/issues/1222)). Additive:
+
+- `Sandbox.dismissedAt` (epoch seconds or null): set when the owner `DELETE`s a sandbox that had
+  already expired. `reason` stays `expired`. `mocactl sbx list` hides a dismissed sandbox as it
+  hides a deleted one.
+- `DELETE /v1/sandboxes/{id}` answers `dismissedAt` too, and audits `sandbox_dismissed` once. An
+  admin's delete of another user's expired sandbox does not dismiss it.
+- Clients: `sbx list --all` hides dismissed sandboxes too. A mocactl before this release still lists
+  them, as it does not read the field.
+
+A dry run of the policy write ([#1206](https://github.com/rossoctl/moca/issues/1206)). Additive:
+
+- `POST /v1/policy/dry-run` takes `PUT /v1/policy`'s body and `?expect=` and makes its checks, in
+  its order: the admin role, validation, `expect`'s form, the compare-and-set, the widening check
+  and the system-wide trust check. It admits the callers the PUT admits, an admin's API token or the
+  installer bearer (#1295's operator flavor). It refuses as the PUT would, with the same status,
+  code and message (`400 invalid_request`, `403 forbidden`, `409 policy_changed` with the `digest`
+  now, `409 system_wide` with `templates`). It stores or changes no policy and adds no audit entry;
+  on a deployment that has never stored a policy, its first read records the default policy, as
+  `GET /v1/policy` does. Its `200` answers `{dryRun: true, policy, digest, narrowed?}`: the digest
+  the PUT would store the policy under, and the builds a trust removal would make private. A route
+  of its own, not a query on the PUT: a control plane ignores a query it does not know, so an older
+  one would have written. An older control plane answers it `404 not_found`.
+- `mocactl sbx policy apply` shows the dry run's verdict after the field-by-field changes (would
+  apply, with the builds it would make private, or refused, with the control plane's message, exit
+  1, no policy stored), and `--dry-run` stops there. Against a control plane without the route it
+  prints the changes alone, with a note.
+
 ## 1.54.0
 
 "My settings": a user reads what applies to them, with who may change each. Additive:
@@ -52,6 +136,44 @@ profile's exact size within its maximums, [#1206](https://github.com/rossoctl/mo
   stored with one is still read, and its quotas are still written; a create on that profile under
   X15 stays refused (`422 policy_refused`, rule `X15` or `envelope`). Fix it with one
   `PUT /v1/policy` that lowers `exact` or raises the maximums.
+
+Fix (egress records cover declared templates,
+[#1267](https://github.com/rossoctl/moca/issues/1267)):
+
+- `GET /v1/hosts/{host}/wanted`'s `egressSids` and `POST /v1/hosts/{host}/egress` took only a host's
+  store-built workers, so a sandbox on a declared template (`SH_SANDBOX_TEMPLATES`, such as
+  `default`) got no egress log: its events were counted `refused`, and the agent shipped none
+  (`egressNotOurs`). A host's workers now also include the ones its inventory reports running
+  (`memory.runningWorkers`), which names a declared worker on any deployment, credentials or not,
+  and the declared workers `SH_EGRESS_HOSTS` gives it. The host agent reports every active
+  `sbx-worker@` unit there, with or without a template record, so a declared worker installed from a
+  `build-snapshot.sh` snapshot is covered too.
+
+Change (the default policy admits the public registries): a deployment that has not stored a policy
+now admits `<default>` and `docker.io`, `ghcr.io`, `quay.io`, `mcr.microsoft.com`, `gcr.io`,
+`registry.k8s.io`, `public.ecr.aws`, `registry.access.redhat.com`, `icr.io` and `cgr.dev`, so a
+self-serve create from one needs no `PUT /v1/policy` first. A stored policy does not change: an
+admin adds the registries with one `PUT /v1/policy`. On a rollback to an image older than the
+repository allowlist, take `docker.io` out of `allowedRegistries` first: a fresh deployment's
+default now admits it, and an older image ignores `allowedRepositories`.
+
+A long-poll wanted read for the host agent (#1281). Additive:
+
+- `GET /v1/hosts/{host}/wanted` takes `wait` (0-25 s) and `since`. With `wait` the answer carries
+  `version`, a digest of the wanted state (`run`, `stop`, `remove`, `preempt`, `starting`,
+  `graced`); with `since` equal to it the request is held until the state changes or `wait` runs
+  out. Without `wait` the answer is unchanged. A `since` without `wait`, or a malformed one, is
+  `400 invalid_request`.
+
+The policy read says what each profile rule means
+([#1131](https://github.com/rossoctl/moca/issues/1131)). Additive:
+
+- `GET /v1/policy` answers `rules`: each rule a profile's `requires` may name (X1, X10, X11, X12,
+  X14, X15), keyed by its id, with a one-line `summary` of what a create on a profile requiring it
+  must show. It is served from the definitions the create's checks act on, beside `policy` rather
+  than in it, so the policy's `digest` is unchanged and an older client ignores it.
+  `mocactl sbx policy` prints the server's line for each rule a profile requires, and its own for
+  an older control plane; `--json` prints the answer as it came.
 
 ## 1.53.0
 
