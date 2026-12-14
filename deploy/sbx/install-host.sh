@@ -52,11 +52,13 @@
 #     so it never starts any moca-egress.service the host has; --egress warns only about egress workers.
 #
 # Touches ONLY its own files: the template unit, its ExecStopPost= helper
-# $SBX_LIBEXEC_DIR/sbx-reap-vms.sh, sbx.slice, sbx-<id>.slice, $SBX_ENV_DIR, and the
+# $SBX_LIBEXEC_DIR/sbx-reap-vms.sh, sbx.slice (and its drop-in sbx.slice.d/memory-accounting.conf),
+# sbx-<id>.slice, $SBX_ENV_DIR, and the
 # worker's directories under $SBX_SRV. Never another install on the same host. Every file it writes
 # is listed in $SBX_ENV_DIR/manifest, and --uninstall is the undo (spec §8.2): it removes the
-# worker's files and, once no worker is left in the manifest, the shared template unit, its helper,
-# sbx.slice and the moca-egress unit it installed (and its env file, unless the operator edited it). It leaves workspace data in place (the janitor, or the operator, removes that).
+# worker's files and, once no worker is left in the manifest, stops any template build still running
+# in sbx.slice (its sbx-build-<pid>.scope) and removes the shared template unit, its helper,
+# sbx.slice with its drop-in, and the moca-egress unit it installed (and its env file, unless the operator edited it). It leaves workspace data in place (the janitor, or the operator, removes that).
 # --keep-shared removes only the worker's own files, even for the last worker: the shared units,
 # moca-egress and its credential injection stay for the next worker (the host agent's removal of a
 # retired build runs it so, so a client's retire never takes a host's egress setup). A plain
@@ -139,15 +141,17 @@
 # builds from (--src, default $SBX_SRV/src: its template-build.sh, install-host.sh and
 # remote-worker/cmd/guest-agent); and with SBX_AGENT_INSTALL=1, SBX_WORKER_BIN and
 # $SBX_BIN_DIR/moca-egress, which the workers it installs run. Then it writes $SBX_ENV_DIR/host-agent.env
-# (0600): the bundle's four lines, SBX_KERNEL, SBX_API_CA_FILE (with api-ca.crt, installed as
+# (0600): the bundle's five lines (BUILD_VM_MEMORY_BOUND among them, #1320), SBX_KERNEL,
+# SBX_API_CA_FILE (with api-ca.crt, installed as
 # host-agent-api-ca.crt), SBX_TEMPLATE_BUILD and SBX_INSTALL_HOST (from --src), followed by the lines of
 # an existing file with any other key, so an operator's own settings (SBX_DISK_FLOOR_GB, SBX_REGISTRY,
 # GOFLAGS, ...) survive a re-run; host-agent.token (0600); worker-defaults.env and relay-ca.crt into
 # $SBX_ENV_DIR/host-agent (0700; each removed when the bundle has none); host-agent.sh as
 # $SBX_LIBEXEC_DIR/sbx-host-agent.sh; the four units (sbx-host-agent.service and .timer,
 # sbx-host-agent-wanted.service and .timer) with this host's paths; and $SBX_SRV/go and $SBX_SRV/home
-# (0700) for the unit's Go caches. It enables both timers, then runs the agent's read-only check
-# (host-agent.sh --check) and exits 1 when that finds the host not ready yet (the install itself is done;
+# (0700) for the unit's Go caches. It enables both timers, then runs the agent's check
+# (host-agent.sh --check: it writes nothing but a trial scope) and exits 1 when that finds the
+# host not ready yet (the install itself is done;
 # fix what the check names and run it again). Its files are the manifest kind `host-agent <path>`;
 # --uninstall-host-agent disables the timers and removes exactly them. The agent's state under $SBX_SRV
 # (snapshots, records, logs, the Go caches) and any worker it installed are left in place.
@@ -673,10 +677,22 @@ uninstall_egress_credentials() {
 
 # The template unit, sbx.slice and the unit's ExecStopPost= helper ($SBX_LIBEXEC_DIR/sbx-reap-vms.sh,
 # #795: it ends the VMs a stopped worker left in its slice). All three are shared by every worker, so
-# all three are `unit` lines: remove_shared_units removes them with the last worker.
+# all three are `unit` lines: remove_shared_units removes them with the last worker. So is sbx.slice's
+# drop-in sbx.slice.d/memory-accounting.conf (#1124): MemoryAccounting=yes for sbx.slice's own cgroup,
+# where a template build bounds its own two VMs (deploy/microvm/build-snapshot.sh's build-<pid>-<role>
+# cgroups). It does not by itself turn memory on for sbx.slice's children: systemd does that for a
+# child unit with memory accounting, a worker's slice or a build's own delegated scope. The slice is
+# systemd's and not delegated, so nothing else may write its cgroup.subtree_control: a later
+# daemon-reload would undo it.
 install_units() {
-  install -d -m 0755 "$SBX_UNIT_DIR" "$SBX_LIBEXEC_DIR"
+  install -d -m 0755 "$SBX_UNIT_DIR" "$SBX_LIBEXEC_DIR" "$SBX_UNIT_DIR/sbx.slice.d"
   install -m 0644 "$SCRIPT_DIR/sbx.slice" "$SBX_UNIT_DIR/sbx.slice"
+  {
+    printf '# Installed by deploy/sbx/install-host.sh (#1124): memory accounting for sbx.slice, where a\n'
+    printf "# template build's two VMs each get a memory-bounded cgroup beside the workers' slices.\n"
+    printf '[Slice]\nMemoryAccounting=yes\n'
+  } >"$SBX_UNIT_DIR/sbx.slice.d/memory-accounting.conf"
+  chmod 0644 "$SBX_UNIT_DIR/sbx.slice.d/memory-accounting.conf"
   install -m 0755 "$SCRIPT_DIR/reap-vms.sh" "$SBX_LIBEXEC_DIR/sbx-reap-vms.sh"
   sed -e "s#^EnvironmentFile=/etc/sbx/#EnvironmentFile=$SBX_ENV_DIR/#" \
     -e "s#^ExecStopPost=-/usr/local/libexec/#ExecStopPost=-$SBX_LIBEXEC_DIR/#" \
@@ -684,6 +700,7 @@ install_units() {
     >"$SBX_UNIT_DIR/sbx-worker@.service"
   chmod 0644 "$SBX_UNIT_DIR/sbx-worker@.service"
   record "unit $SBX_UNIT_DIR/sbx.slice"
+  record "unit $SBX_UNIT_DIR/sbx.slice.d/memory-accounting.conf"
   record "unit $SBX_UNIT_DIR/sbx-worker@.service"
   record "unit $SBX_LIBEXEC_DIR/sbx-reap-vms.sh"
 }
@@ -1247,19 +1264,42 @@ drop_manifest_lines() { # drop_manifest_lines -e FIXED... : remove every manifes
   mv "$SBX_ENV_DIR/manifest.new" "$SBX_ENV_DIR/manifest"
 }
 
+# stop_build_scopes: stop every active template build scope, sbx-build-<pid>.scope in sbx.slice
+# (deploy/microvm/build-snapshot.sh, #1124), before the shared units go. A build the host agent
+# started is bound to the agent's service and stops with it, but one started by hand is bound to
+# nothing, and a build left running would hold sbx.slice. Through systemd, never an rmdir of the
+# scope's cgroup: the scope is systemd's unit (only its subtree is the build's), and stopping it ends
+# the build with SIGTERM, which its signal trap turns into its teardown (its VMM reaped, its jail
+# unmounted, its VMs' cgroups removed). Best effort.
+stop_build_scopes() {
+  local unit
+  while read -r unit _; do
+    [[ "$unit" =~ ^sbx-build-[0-9]+\.scope$ ]] || continue
+    if systemctl stop "$unit"; then
+      log "stopped $unit, a template build still running (no SBX0 worker left on this host)"
+    else
+      echo "WARNING: could not stop $unit, a template build still running; stop it with: systemctl stop $unit" >&2
+    fi
+  done < <(systemctl list-units --type=scope --state=active --plain --no-legend 'sbx-build-*.scope' 2>/dev/null || true)
+}
+
 # Once the manifest names no worker, the units it lists as shared (`unit <path>`: the template unit
-# and sbx.slice) have nothing left to serve: remove them and their lines. Only what the manifest
-# lists, so a host whose manifest is gone keeps whatever is there.
+# and sbx.slice) have nothing left to serve: remove them and their lines, after stopping any template
+# build still running in sbx.slice (stop_build_scopes). Only what the manifest lists, so a host whose
+# manifest is gone keeps whatever is there.
 remove_shared_units() {
   local kind path
   [[ -f "$SBX_ENV_DIR/manifest" ]] || return 0
   ! grep -q '^worker ' "$SBX_ENV_DIR/manifest" || return 0
+  stop_build_scopes
   while read -r kind path; do
     [[ "$kind" == unit && -n "$path" ]] || continue
     # Removing a slice's file leaves the slice loaded in systemd (empty) until a reboot: stop it
     # first. Its worker slices were stopped by their own uninstalls, so nothing runs in it.
     [[ "$path" != *.slice ]] || systemctl stop "$(basename "$path")" || true
     rm -f "$path"
+    # A drop-in's directory goes with its last file.
+    [[ "$(dirname "$path")" != *.d ]] || rmdir "$(dirname "$path")" 2>/dev/null || true
     drop_manifest_lines -x -e "unit $path"
     log "removed $path (no SBX0 worker left on this host)"
   done < <(grep '^unit ' "$SBX_ENV_DIR/manifest" || true)
@@ -1404,7 +1444,7 @@ uninstall_janitor() {
 # The keys of the host bundle's host-agent.env, exactly what setup.sh's write_store_bundles writes, and
 # the ones --host-agent manages besides: an existing host-agent.env line with any other key is the
 # operator's, and is kept.
-HOST_AGENT_BUNDLE_KEYS='SBX_API_URL SBX_HOST_ID SBX_ACTIVE_LIMIT SBX_AGENT_INSTALL'
+HOST_AGENT_BUNDLE_KEYS='SBX_API_URL SBX_HOST_ID SBX_ACTIVE_LIMIT SBX_AGENT_INSTALL BUILD_VM_MEMORY_BOUND'
 HOST_AGENT_MANAGED_KEYS="$HOST_AGENT_BUNDLE_KEYS SBX_KERNEL SBX_API_CA_FILE SBX_TEMPLATE_BUILD SBX_INSTALL_HOST"
 HOST_AGENT_UNITS='sbx-host-agent.service sbx-host-agent.timer sbx-host-agent-wanted.service sbx-host-agent-wanted.timer'
 

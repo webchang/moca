@@ -469,6 +469,58 @@ from an API grant (`mocactl sbx admin subjects grant`); only an admin named in
 The check and the write are one locked step, so a write built from an older policy cannot restore
 trust a settings admin removed meanwhile.
 
+### Writing the policy at deploy time
+
+A settings admin logs in through the identity provider, so while GitHub or the OIDC provider is
+down nobody can widen the policy through the API. `setup.sh` is the deploy-time channel for it, as
+for every other setting: give it the policy as a file and re-run it with the cluster-admin
+kubeconfig, no login
+([#1133](https://github.com/rossoctl/moca/issues/1133)). It needs the template store
+(`SBX_TEMPLATE_STORE=1`, or `SBX_PROFILE=combined`).
+
+```bash
+mocactl sbx policy --json > policy.json   # or the policy you keep in your deployment repository
+# ... make the change in policy.json's "policy" (a bare policy is taken too) ...
+SBX_TEMPLATE_POLICY_FILE=policy.json deploy/sbx/setup.sh --env-file sbx.env
+```
+
+- **Before anything is applied** the file is refused unless it is one JSON object with a `schema`
+  string and a `profiles` object (the bare policy, or `mocactl sbx policy --json` output). Every
+  other check is the control plane's, at the write.
+- **At the end of the run** `setup.sh` reads the stored policy and its digest and prints what the
+  file changes, as a diff of the two (key-sorted JSON). A file equal to the stored policy writes
+  nothing. Otherwise it asks the control plane's dry run (`POST /v1/policy/dry-run`, the PUT's
+  checks with nothing stored) and prints its verdict with the diff: whether it admits the write,
+  and any builds a trust removal would make private. A write the dry run refuses is not tried, and
+  the run fails with its reason. A control plane before API 1.55.0 has no dry run: the run says so,
+  and the diff is the preview. Then it writes the file with `PUT /v1/policy?expect=<the digest read>`, the
+  validated compare-and-set an admin's write takes, and prints the new digest
+  (`template policy written: digest sha256:…`) and any builds a trust removal made private. A
+  refusal (`400` with the problems named, `409 policy_changed` if something wrote in between)
+  writes nothing and fails the run; everything else in the run is already applied. The diff can
+  include subject ids from `quotaBySubject`: don't paste the run's output into a public issue or
+  chat.
+- **The bearer.** The write authenticates with the installer token `SH_INSTALLER_TOKEN`, which
+  `setup.sh` already keeps in the Secret `moca-mu1` and which the policy routes take as a settings
+  admin, so it may widen ([Users, enrollment and roles](../../reference/users-and-roles.md)).
+  `setup.sh` reads it from `moca-mu1` and presents it over `kubectl exec` to the control plane's
+  own port, on stdin, never in a command line or the log, so no Route, CA or login is involved. The
+  policy input adds no credential and rolls nothing.
+- **Who wrote it.** The `policy` records of `setup.sh`'s writes name the subject `installer`, the
+  same subject as enrollment automation's writes with that token. `sbx-policy-applied` (below) is
+  what tells them apart: it holds the digest `setup.sh` wrote, who ran the run and when.
+- **An admin's change is never replaced unseen.** The digest `setup.sh` wrote is kept in the
+  ConfigMap `sbx-policy-applied` (`SH_POLICY_DIGEST`), with who ran the run
+  (`SH_POLICY_APPLIED_BY`, the kubeconfig's user from `kubectl auth whoami`, or `unknown`) and when
+  (`SH_POLICY_APPLIED_AT`, UTC). If the stored policy is not that one (an admin wrote the policy or
+  a quota through the API since), or `setup.sh` never wrote a policy to this store, the run prints
+  the diff and refuses to write; per-subject quota overrides (`quotaBySubject`) live in the policy,
+  so the diff shows any the file would drop. Fold the stored changes into the file and re-run, or
+  re-run with `SBX_ACK_POLICY=1` on the command line to make the file win. A new store (no
+  `moca-sbx-templates` claim before the run) holds the image's default, which the file replaces
+  with no acknowledgement.
+- **Unset**, `setup.sh` makes no policy call and creates nothing for it.
+
 **Trusting a gate record, and self-attested templates.** Trust comes from who submitted a gate
 record or from an admin's list, never from what the record says:
 
@@ -1509,7 +1561,7 @@ sudo <checkout>/deploy/sbx/install-host.sh --uninstall-janitor
 They remove exactly what the installs recorded in `/etc/sbx/manifest`; the last worker's uninstall
 also removes the shared `sbx-worker@.service`, `sbx-reap-vms.sh` and `sbx.slice`, the host sampler
 ([The host sampler](#the-host-sampler)), and the `moca-egress.service` it
-installed ([Guest egress](#guest-egress)). Workspace data under `/srv/sbx/workspaces/<id>` and its jail `/srv/sbx/jail/j<12 hex of the id>` (the uninstall names it) is left; remove it by hand.
+installed ([Guest egress](#guest-egress)). Before removing them it stops any template build still running on the host (an active `sbx-build-<pid>.scope`), so an in-flight build ends there. Workspace data under `/srv/sbx/workspaces/<id>` and its jail `/srv/sbx/jail/j<12 hex of the id>` (the uninstall names it) is left; remove it by hand.
 
 In the cluster, delete what `setup.sh` applied, then its Secrets and ConfigMaps:
 
@@ -1791,7 +1843,8 @@ rm -rf ~/host-agent-bundle
   Then it enables both timers.
 
 - **It ends by running the agent's check** and exits 1 if the host isn't ready yet. Run the check
-  again at any time, read-only:
+  again at any time, as root (it writes nothing but a trial scope; see the build VMs' memory bound
+  below):
 
   ```bash
   sudo /usr/local/libexec/sbx-host-agent.sh --check
@@ -1800,15 +1853,17 @@ rm -rf ~/host-agent-bundle
   It prints one `ok`, `warn` or `FAIL` line per item, never the token. A host whose
   `/etc/sbx/host-agent/worker-defaults.env` (written only for auto-install on) sits beside
   `SBX_AGENT_INSTALL=0` gets a warning, never a failure: it installs no worker, and its new builds
-  are rejected (`W.id`).
+  are rejected (`W.id`). It also reports `BUILD_VM_MEMORY_BOUND` and whether this host can bound
+  its build VMs (below).
 
 - **A re-run** (a new bundle, a moved checkout) keeps your own lines in `host-agent.env`, such as
   `SBX_DISK_FLOOR_GB`, `SBX_REGISTRY` or `GOFLAGS`, and the kernel when you don't give `--kernel`.
-  It rewrites eight keys: the bundle's `SBX_API_URL`, `SBX_HOST_ID`, `SBX_ACTIVE_LIMIT` and
-  `SBX_AGENT_INSTALL`, and `SBX_KERNEL`, `SBX_API_CA_FILE`, `SBX_TEMPLATE_BUILD` and
+  It rewrites nine keys: the bundle's `SBX_API_URL`, `SBX_HOST_ID`, `SBX_ACTIVE_LIMIT`,
+  `SBX_AGENT_INSTALL` and `BUILD_VM_MEMORY_BOUND`, and `SBX_KERNEL`, `SBX_API_CA_FILE`, `SBX_TEMPLATE_BUILD` and
   `SBX_INSTALL_HOST`, which it manages itself
   ([Template auto-install](#template-auto-install-the-agent-installs-the-workers) has the details).
-  So set a host's active limit through `setup.sh`'s `SBX_HOST_ACTIVE_LIMIT`, not by hand.
+  So set a host's active limit through `setup.sh`'s `SBX_HOST_ACTIVE_LIMIT`, not by hand, and its
+  build memory bound through `SBX_BUILD_VM_MEMORY_BOUND`.
 - **`--uninstall-host-agent`** removes exactly what the installer wrote. The agent's state under
   `/srv/sbx` and the workers it installed stay.
 - **A checkout another user owns,** for example a non-root clone, needs `GOFLAGS=-buildvcs=false` in
@@ -1829,7 +1884,8 @@ What the installer sets up, item by item, for reference or a manual install:
   [Template auto-install](#template-auto-install-the-agent-installs-the-workers)), add
   `SBX_KERNEL` (and `SBX_API_CA_FILE`, if the bundle has a CA) to the env file, and delete the copy;
 - on the host, `/etc/sbx/host-agent.env` (`SBX_API_URL`, `SBX_HOST_ID`, `SBX_AGENT_INSTALL`
-  (`0` or `1`, as `setup.sh` wrote it), `SBX_KERNEL`, optionally `SBX_AGENT_BUNDLE` (default
+  (`0` or `1`, as `setup.sh` wrote it), `BUILD_VM_MEMORY_BOUND` (`required` unless `setup.sh` was
+  given another value; see below), `SBX_KERNEL`, optionally `SBX_AGENT_BUNDLE` (default
   `/etc/sbx/host-agent`, which the units set),
   `SBX_API_CA_FILE`, `SBX_DISK_FLOOR_GB`, `SBX_BUILD_CONCURRENCY`, `SBX_ACTIVE_LIMIT`,
   `SBX_IDLE_LIMIT_S`, `SBX_MEM_FLOOR_MIB`, `SBX_MEM_PRESSURE_LIMIT` (see "Memory-aware placement"
@@ -1871,7 +1927,8 @@ uploaded log are redacted (`SBX_REGISTRY` exactly, then URLs, registry hosts, IP
 12-digit account ids); the full log stays on the host in `/srv/sbx/agent-logs/` (0700). The reason
 leads with a code a client can branch on: `image_refused` (step `image`: the light image check,
 run on every build, refused the image, e.g. its `/etc/hosts` is a symlink; a missing `localhost` line only warns),
-`pull_failed`, `probe_failed`, `disk_floor`, `spec_refused`, `build_failed`, or `leak_refused` (step `report`): the template record or manifest,
+`bound_refused` (step `bound`: the build VMs' memory bound could not be set at
+`BUILD_VM_MEMORY_BOUND=required`; below), `pull_failed`, `probe_failed`, `disk_floor`, `spec_refused`, `build_failed`, or `leak_refused` (step `report`): the template record or manifest,
 which go byte for byte, names `SBX_REGISTRY`, so the build is reported failed and neither is sent.
 Name the image in the spec without its registry; `SBX_REGISTRY` supplies it at the pull. A build
 the agent claimed but cannot carry on with is reported failed `agent_error`, with the agent's own
@@ -1880,6 +1937,36 @@ fixed wording and its step (`gate`: a gate record it could not fetch, or whose b
 build), so it does not stay `building`. Text that
 reached the store before a redaction rule existed is removed offline with
 `template-onboarding/redact-provenance.py` (its `--catalog-only` mode for a build's stored log).
+
+**The build VMs' memory bound
+([#1320](https://github.com/rossoctl/moca/issues/1320)).** `build-snapshot.sh` runs each build in
+its own delegated scope (`sbx-build-<pid>.scope` in `sbx.slice`) and each build VM in its own cgroup
+there with `memory.max`, so a build's VMs can't take memory from the host's running workers.
+`BUILD_VM_MEMORY_BOUND` in `host-agent.env` says what happens where that bound can't be set, and
+`setup.sh` writes `required` into each host bundle (`SBX_BUILD_VM_MEMORY_BOUND`, default
+`required`). With `required` the build fails before any VM starts, reported `bound_refused` (step
+`bound`), with `build-snapshot.sh`'s reason (`BUILD_VM_MEMORY_BOUND=required, but ...`). With `auto`
+(also what an empty or missing value means) such a VM runs unbounded, and the only sign is a
+`warning:` line in the build's log in `/srv/sbx/agent-logs/`; `off` sets no bound. Any other value
+is refused at start (exit 2).
+
+- **The upgrade risk:** a build host that can't make the scope (cgroup v1, a systemd too old for a
+  transient scope with `Delegate=`, a container host) fails every build once it has the new bundle,
+  where before it built unbounded with a warning. Run the check first:
+  `sudo /usr/local/libexec/sbx-host-agent.sh --check`. Its `build memory bound` lines say how the
+  host is set (`ok` at `required`, `warn` otherwise) and whether it can bound its builds: cgroup v2
+  with the memory controller, and a trial scope
+  `systemd-run --scope --slice=sbx.slice -p Delegate=yes ... true`, the path a build takes; `FAIL`
+  at `required` when either is missing, or when the trial scope doesn't start within 10 s (the
+  probe's bound, with `timeout` on the PATH).
+- **The check is not read-only for this line:** the trial scope needs root, and on a host with no
+  worker yet it leaves an empty transient `sbx.slice`, which the first worker install takes over.
+  Not run as root, the check skips the probe with a warning, never a `FAIL`, whatever the setting:
+  `run --check as root to test the delegated scope`.
+- **The check probes `sbx.slice`,** the default parent. A host that sets its own
+  `BUILD_VM_PARENT_CGROUP` in `host-agent.env` (a host-local line) is checked for the default only.
+- **A way out, recorded:** fix the host, or re-run `setup.sh` with
+  `SBX_BUILD_VM_MEMORY_BOUND=auto` and re-install the host's bundle.
 
 **The registry hash.** With `SBX_REGISTRY` set, the inventory carries `registrySha256`, the SHA-256
 of the lower-cased registry host, never the host itself. The control plane uses it to recognize an
