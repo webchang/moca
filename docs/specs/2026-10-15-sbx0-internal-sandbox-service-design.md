@@ -587,7 +587,7 @@ Every curated template ships `tar` and `git` (§8.2).
     the Claude Code on `PATH` is older than 2.0.0. A repository configured before those three were
     dropped still lists them, so `sbx up` takes back the ones its own record says it added, and
     leaves one the developer wrote (#574).
-- **OpenCode:** `opencode.json` gets `mcp.sandbox = { "type": "local", "command": ["mocactl", "sbx", "mcp"], "enabled": true }`,
+- **OpenCode:** `opencode.json` gets `mcp.servers.sandbox = { "type": "local", "command": ["mocactl", "sbx", "mcp"], "codemode": false }`,
   and `tools` set to `false` for `bash`, `read`, `edit`, `write`, `patch`, `apply_patch`
   (`patch`'s newer name), `glob`, `grep`, `list`, `lsp`, `webfetch`, `websearch`, `task`,
   older versions' `multiedit`, `skill` (it reads the laptop's SKILL.md files into the session),
@@ -837,7 +837,7 @@ Each one carries `bash`, `git`, `tar`, `ripgrep` and its toolchain, and is pinne
 > `2026-11-03-template-lifecycle-and-provenance-design.md`. The operator steps are
 > [RUNBOOK §5](../operate/sandbox-service/runbook.md#5-adding-updating-and-removing-a-template), and the live
 > check that each template's sandboxes run on its own worker is
-> [RUNBOOK §14](../operate/sandbox-service/runbook.md#14-checking-the-templates). Nothing here changes: one
+> [RUNBOOK §14](../operate/sandbox-service/live-checks.md#checking-the-templates). Nothing here changes: one
 > worker still serves one template's snapshot.
 
 **`deploy/sbx/install-host.sh <bundle-dir>`** installs or updates one template unit from its bundle.

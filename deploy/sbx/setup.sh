@@ -108,6 +108,10 @@
 #                           an owner may set (cacheDropS), in seconds. The control plane's
 #                           SH_SANDBOX_CACHE_DROP_CEILING_S and every worker bundle's
 #                           SH_LEASE_CACHE_DROP_CEILING_S, so both clamp alike
+#   SBX_LEASE_FPR_ORDER     optional; 0-10, or kernel, default 4: the free-page reporting order a lease
+#                           guest gets on its first request (#1314), in blocks of 2^order pages; 0
+#                           returns 4 KiB blocks, kernel keeps the kernel's. Every worker bundle's
+#                           SH_LEASE_FPR_ORDER; the control plane does not read it
 #   SBX_EGRESS_CREDENTIALS  optional; unset, 0 or 1 (SBX0.2b, spec §4.3). 1 turns on user-scoped egress
 #                           credentials: the control plane's file store (a PVC) and credential routes,
 #                           a KEK and one bearer per KVM host in the Secret sbx-egress, and an egress
@@ -276,6 +280,16 @@
 #                           minute past that bound (#844); set explicitly, a shorter one is refused
 #   SBX_API_CA_FILE         optional; a PEM CA the janitor trusts for the API Route, when that Route's
 #                           certificate (the router's default, say) is not publicly trusted
+#   SBX_CP_MEMORY_MI        optional; the control plane's memory limit in MiB, 512-16384 (unset: the base's
+#                           512Mi, request 256Mi). Set, its request becomes half the limit, and Node's heap
+#                           ceiling is pinned in NODE_OPTIONS (--max-old-space-size=SBX_CP_HEAP_MI). Unset,
+#                           the image's entrypoint sets the ceiling to three quarters of the limit (#1094);
+#                           a ceiling pinned in NODE_OPTIONS wins over it. In no settings hash, but the pod
+#                           template changes, so the apply rolls the control plane (one replica: a quiet
+#                           window)
+#   SBX_CP_HEAP_MI          optional, with SBX_CP_MEMORY_MI only; default three quarters of it, at least 256
+#                           and at most three quarters of the limit (heap <= limit * 3 / 4, whole MiB: the
+#                           entrypoint's rule; the quarter left is Node's own memory outside the heap)
 #
 # The installer token (SH_INSTALLER_TOKEN, in moca-mu1): generated once and kept, like the janitor's.
 # A static operator bearer for the members API -- GET/PUT/DELETE /v1/subjects and its roles routes,
@@ -305,8 +319,7 @@
 # [+ api-ca.crt], for install-host.sh --janitor) and, with SBX_EGRESS_CREDENTIALS=1, egress/<host id>/
 # (egress.env, egress.token [+ api-ca.crt], for install-host.sh --egress). Copy each bundle straight to its host and delete
 # the copy. With SBX_TEMPLATE_STORE=1 and SBX_TEMPLATE_HOSTS, also host-agent/<host id>/
-# (host-agent.env, host-agent.token [+ api-ca.crt]) for deploy/sbx/host-agent.sh (the runbook's (docs/operate/sandbox-service/runbook.md) host
-# agent section). Users log in with `mocactl sbx login`; nothing here is handed to them. With
+# (host-agent.env, host-agent.token [+ api-ca.crt]) for deploy/sbx/host-agent.sh (docs/operate/sandbox-service/template-hosts.md). Users log in with `mocactl sbx login`; nothing here is handed to them. With
 # SBX_PROFILE=combined all of it goes to deploy/sbx/.generated-<SBX_NAMESPACE>/ instead, with
 # moca-ca.crt (the supervisor Route's self-signed certificate, the CA its clients trust, e.g.
 # NODE_EXTRA_CA_CERTS) beside the other CAs.
@@ -383,6 +396,19 @@ validate() {
     die "SBX_STORAGE_CLASS must be a storage class name (lower-case alphanumerics, '-' and '.'), got '$SBX_STORAGE_CLASS'"
   [[ -z "${SBX_TEMPLATE_STORAGE_CLASS:-}" || "$SBX_TEMPLATE_STORAGE_CLASS" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] ||
     die "SBX_TEMPLATE_STORAGE_CLASS must be a storage class name (lower-case alphanumerics, '-' and '.'), got '$SBX_TEMPLATE_STORAGE_CLASS'"
+  # The control plane's memory (#1331). No leading zero, so the arithmetic never reads octal.
+  if [[ -n "${SBX_CP_MEMORY_MI:-}" ]]; then
+    [[ "$SBX_CP_MEMORY_MI" =~ ^[1-9][0-9]{2,4}$ ]] && ((SBX_CP_MEMORY_MI >= 512 && SBX_CP_MEMORY_MI <= 16384)) ||
+      die "SBX_CP_MEMORY_MI must be the control plane's memory limit in MiB, 512-16384, got '$SBX_CP_MEMORY_MI'"
+    : "${SBX_CP_HEAP_MI:=$((SBX_CP_MEMORY_MI * 3 / 4))}"
+    # At most three quarters of the limit, inclusive, the entrypoint's own rule
+    # (scripts/node-heap-entrypoint.sh): a quarter stays outside the heap for V8's off-heap memory,
+    # native buffers and spawned helpers. The default sits exactly on it; 256 is the floor.
+    [[ "$SBX_CP_HEAP_MI" =~ ^[1-9][0-9]{2,4}$ ]] && ((SBX_CP_HEAP_MI >= 256 && SBX_CP_HEAP_MI <= SBX_CP_MEMORY_MI * 3 / 4)) ||
+      die "SBX_CP_HEAP_MI must be at least 256 and at most three quarters of SBX_CP_MEMORY_MI ($SBX_CP_MEMORY_MI), $((SBX_CP_MEMORY_MI * 3 / 4)) MiB (heap <= limit * 3 / 4, the entrypoint's rule: a quarter stays outside the heap), got '$SBX_CP_HEAP_MI'"
+  else
+    [[ -z "${SBX_CP_HEAP_MI:-}" ]] || die 'SBX_CP_HEAP_MI needs SBX_CP_MEMORY_MI (the limit it must stay under)'
+  fi
   [[ -n "${SBX_WORKERS:-}" ]] || die 'SBX_WORKERS is required: the template worker ids, space-separated'
   local seen=' ' w
   for w in $SBX_WORKERS; do
@@ -501,7 +527,7 @@ validate() {
   : "${SBX_LIFETIME_DAYS:=7}" "${SBX_MAX_LIFETIME_DAYS:=30}" "${SBX_MAX_PER_SUBJECT:=3}" "${SBX_MAX_TOTAL:=40}" "${SBX_MAX_INFLIGHT:=2}"
   : "${SBX_WORKSPACE_IMAGE_MB:=2048}" "${SBX_TOKEN_TTL_MINUTES:=15}" "${SBX_RETENTION_DAYS:=14}"
   : "${SBX_MODES_ALLOWED:=per-exec,lease,lease+processes}" "${SBX_IDLE_CEILING_S:=1800}" "${SBX_LEASE_CACHE_DROP_S:=30}"
-  : "${SBX_LEASE_CACHE_DROP_CEILING_S:=1800}"
+  : "${SBX_LEASE_CACHE_DROP_CEILING_S:=1800}" "${SBX_LEASE_FPR_ORDER:=4}"
   [[ "$SBX_LIFETIME_DAYS" =~ ^([1-9]|[12][0-9]|30)$ ]] || die 'SBX_LIFETIME_DAYS must be a whole number of days, 1-30'
   [[ "$SBX_MAX_LIFETIME_DAYS" =~ ^([1-9]|[12][0-9]|30|off)$ ]] ||
     die 'SBX_MAX_LIFETIME_DAYS must be a whole number of days, 1-30, or off'
@@ -543,6 +569,10 @@ validate() {
   [[ "$SBX_LEASE_CACHE_DROP_CEILING_S" =~ ^[1-9][0-9]{0,4}$ ]] &&
     ((SBX_LEASE_CACHE_DROP_CEILING_S >= 30 && SBX_LEASE_CACHE_DROP_CEILING_S <= 86400)) ||
     die 'SBX_LEASE_CACHE_DROP_CEILING_S must be a whole number of seconds, 30-86400'
+  # microvm-worker's bounds (vmpool.MaxLeaseFPROrder): 0 is an order, and kernel leaves the kernel's.
+  # No leading zero, so the bundle compares as a string in check_host_value.
+  [[ "$SBX_LEASE_FPR_ORDER" == kernel || "$SBX_LEASE_FPR_ORDER" =~ ^(0|[1-9]|10)$ ]] ||
+    die 'SBX_LEASE_FPR_ORDER must be a page order from 0 to 10, or kernel'
   # A token minted just before a delete reaches the sandbox for its lifetime plus the relay's 30 s
   # leeway, and each Exec it sends restarts the lease's idle clock, so a lease can stay live that long
   # plus the idle timeout. The janitor must not free the workspace (and its lease state file) under
@@ -1007,6 +1037,7 @@ preflight() {
   check_host_ceiling
   check_host_value SH_LEASE_CACHE_DROP_S "$SBX_LEASE_CACHE_DROP_S" 30
   check_host_value SH_LEASE_CACHE_DROP_CEILING_S "$SBX_LEASE_CACHE_DROP_CEILING_S" 1800
+  check_host_value SH_LEASE_FPR_ORDER "$SBX_LEASE_FPR_ORDER" 4
   check_unknown_bundles
   check_policy_store
 }
@@ -1047,10 +1078,10 @@ read_live_max() {
 # Turning template auto-install off (its design §8.1): with SBX_TEMPLATE_AUTO_INSTALL off, this run
 # writes no SH_WORKER_TOKENS, so where the live sbx-settings has it on, the relay stops admitting
 # worker tokens and every agent-installed worker is refused when it next connects. Said, not refused:
-# the operator decides, and the runbook's "Turning auto-install off" says how to recover.
+# the operator decides, and "Turning auto-install off" in docs/operate/sandbox-service/template-hosts.md says how to recover.
 warn_auto_install_off() {
   [[ -z "$AUTO_INSTALL" && "$LIVE_WORKER_TOKENS" == 1 ]] || return 0
-  log "WARNING: SBX_TEMPLATE_AUTO_INSTALL is off but the live sbx-settings has SH_WORKER_TOKENS=1: agent-installed workers will be refused by the relay after this run. On each template host, uninstall each one (deploy/sbx/install-host.sh --uninstall <worker> --keep-shared) or reinstall it as an operator's worker with a static token (docs/operate/sandbox-service/runbook.md, Turning auto-install off)"
+  log "WARNING: SBX_TEMPLATE_AUTO_INSTALL is off but the live sbx-settings has SH_WORKER_TOKENS=1: agent-installed workers will be refused by the relay after this run. On each template host, uninstall each one (deploy/sbx/install-host.sh --uninstall <worker> --keep-shared) or reinstall it as an operator's worker with a static token (docs/operate/sandbox-service/template-hosts.md, Turning auto-install off)"
 }
 
 # check_host_idle compares against the bundles last written; with none (deploy/sbx/.generated lost,
@@ -1904,6 +1935,17 @@ write_overlay() {
     # has no annotations map; p4-relay gives the relay's one, so there this adds a key.
     printf '  - target: { kind: Deployment, name: moca-control-plane }\n    patch: |-\n'
     printf '      - { op: add, path: /spec/template/metadata/annotations, value: { sbx.moca.dev/settings-hash: "%s" } }\n' "$SETTINGS_HASH"
+    # SBX_CP_MEMORY_MI (#1331): the limit, the request and the heap ceiling together, as a strategic
+    # merge (containers and env merge by name, so the CPU values and the overlay's env stay). The
+    # pinned NODE_OPTIONS wins over the entrypoint's three quarters. Unset, nothing is emitted and
+    # the base's values render.
+    if [[ -n "${SBX_CP_MEMORY_MI:-}" ]]; then
+      printf '  - target: { kind: Deployment, name: moca-control-plane }\n    patch: |-\n'
+      printf '      apiVersion: apps/v1\n      kind: Deployment\n      metadata: { name: moca-control-plane }\n'
+      printf '      spec:\n        template:\n          spec:\n            containers:\n              - name: control-plane\n'
+      printf '                resources: { requests: { memory: %sMi }, limits: { memory: %sMi } }\n' "$((SBX_CP_MEMORY_MI / 2))" "$SBX_CP_MEMORY_MI"
+      printf '                env:\n                  - { name: NODE_OPTIONS, value: "--max-old-space-size=%s" }\n' "$SBX_CP_HEAP_MI"
+    fi
     printf '  - target: { kind: Deployment, name: sandbox-relay }\n    patch: |-\n'
     printf '      - { op: add, path: /spec/template/metadata/annotations/sbx.moca.dev~1settings-hash, value: "%s" }\n' "$RELAY_HASH"
     # SBX_STORAGE_CLASS: one storageClassName on every claim this run renders, for a cluster with
@@ -2015,8 +2057,9 @@ write_bundles() {
       # SH_LEASE_IDLE_CEILING_S: the control plane's SH_SANDBOX_IDLE_CEILING_S, so both clamp alike.
       # SH_LEASE_CACHE_DROP_S: SBX_LEASE_CACHE_DROP_S, the workers' alone (#1011).
       # SH_LEASE_CACHE_DROP_CEILING_S: the control plane's SH_SANDBOX_CACHE_DROP_CEILING_S, likewise.
-      printf 'RELAY_ADDR=%s:443\nRELAY_TLS=true\nSANDBOX_ID=%s\nSANDBOX_TOKEN=%s\nSH_WORKSPACE_IDLE=%sh\nSH_WORKSPACE_IMAGE_MB=%s\nSH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\n' \
-        "$SBX_ATTACH_HOST" "$id" "$tok" "$WORKSPACE_IDLE_H" "$SBX_WORKSPACE_IMAGE_MB" "$SBX_IDLE_CEILING_S" "$SBX_LEASE_CACHE_DROP_S" "$SBX_LEASE_CACHE_DROP_CEILING_S" >"$d/worker.env"
+      # SH_LEASE_FPR_ORDER: SBX_LEASE_FPR_ORDER, likewise the workers' alone (#1349).
+      printf 'RELAY_ADDR=%s:443\nRELAY_TLS=true\nSANDBOX_ID=%s\nSANDBOX_TOKEN=%s\nSH_WORKSPACE_IDLE=%sh\nSH_WORKSPACE_IMAGE_MB=%s\nSH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\nSH_LEASE_FPR_ORDER=%s\n' \
+        "$SBX_ATTACH_HOST" "$id" "$tok" "$WORKSPACE_IDLE_H" "$SBX_WORKSPACE_IMAGE_MB" "$SBX_IDLE_CEILING_S" "$SBX_LEASE_CACHE_DROP_S" "$SBX_LEASE_CACHE_DROP_CEILING_S" "$SBX_LEASE_FPR_ORDER" >"$d/worker.env"
       if [[ -f "$GEN/attach-ca.crt" ]]; then cp "$GEN/attach-ca.crt" "$d/relay-ca.crt"; else rm -f "$d/relay-ca.crt"; fi
     done
     chmod 700 "$GEN" "$GEN"/workers "$GEN"/workers/* 2>/dev/null || true
@@ -2092,11 +2135,11 @@ write_egress_bundles() {
   done
 }
 
-# The host-agent bundle of each template host (the runbook's (docs/operate/sandbox-service/runbook.md) host agent section): host-agent.env (the API URL,
+# The host-agent bundle of each template host (docs/operate/sandbox-service/template-hosts.md): host-agent.env (the API URL,
 # the host id and SBX_AGENT_INSTALL; no secret), host-agent.token (the host's bearer alone, no
 # newline) and, with SBX_API_CA_FILE, api-ca.crt. With auto-install on (template auto-install design
 # §4.4) also worker-defaults.env, the settings install-host.sh --agent gives every worker the agent
-# installs (exactly its seven keys: the worker bundles' values, less a worker's id and token), and
+# installs (exactly its eight keys: the worker bundles' values, less a worker's id and token), and
 # relay-ca.crt with a self-signed attach certificate; off, those two are removed. On the host, the
 # env and token go to /etc/sbx/, worker-defaults.env and relay-ca.crt to /etc/sbx/host-agent/ (the
 # agent's SBX_AGENT_BUNDLE). A host no longer listed loses its directory.
@@ -2126,8 +2169,8 @@ write_store_bundles() {
       chmod 600 "$d/host-agent.env" "$d/host-agent.token"
       if [[ -n "$AUTO_INSTALL" ]]; then
         # The same values as write_bundles' worker.env (keep the two in step).
-        printf 'RELAY_ADDR=%s:443\nRELAY_TLS=true\nSH_WORKSPACE_IDLE=%sh\nSH_WORKSPACE_IMAGE_MB=%s\nSH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\n' \
-          "$SBX_ATTACH_HOST" "$WORKSPACE_IDLE_H" "$SBX_WORKSPACE_IMAGE_MB" "$SBX_IDLE_CEILING_S" "$SBX_LEASE_CACHE_DROP_S" "$SBX_LEASE_CACHE_DROP_CEILING_S" >"$d/worker-defaults.env"
+        printf 'RELAY_ADDR=%s:443\nRELAY_TLS=true\nSH_WORKSPACE_IDLE=%sh\nSH_WORKSPACE_IMAGE_MB=%s\nSH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\nSH_LEASE_FPR_ORDER=%s\n' \
+          "$SBX_ATTACH_HOST" "$WORKSPACE_IDLE_H" "$SBX_WORKSPACE_IMAGE_MB" "$SBX_IDLE_CEILING_S" "$SBX_LEASE_CACHE_DROP_S" "$SBX_LEASE_CACHE_DROP_CEILING_S" "$SBX_LEASE_FPR_ORDER" >"$d/worker-defaults.env"
         chmod 600 "$d/worker-defaults.env"
         if [[ -f "$GEN/attach-ca.crt" ]]; then
           cp "$GEN/attach-ca.crt" "$d/relay-ca.crt.new" && chmod 600 "$d/relay-ca.crt.new" && mv "$d/relay-ca.crt.new" "$d/relay-ca.crt"
@@ -2149,7 +2192,7 @@ write_store_bundles() {
   for id in $STORE_HOSTS; do
     where="host-agent.env and host-agent.token as /etc/sbx/host-agent.env and /etc/sbx/host-agent.token"
     [[ -z "$AUTO_INSTALL" ]] || where+=", worker-defaults.env and relay-ca.crt (if present) into /etc/sbx/host-agent/; a host that keeps its old copy keeps SBX_AGENT_INSTALL=0 and never installs; merge the new line into its /etc/sbx/host-agent.env"
-    log "host-agent bundle: $GEN/host-agent/$id  (copy to host $id: $where; then run install-host.sh --host-agent <copy> --kernel PATH there (the runbook's (docs/operate/sandbox-service/runbook.md) host agent section), which also re-installs it over a running agent; delete the copy)"
+    log "host-agent bundle: $GEN/host-agent/$id  (copy to host $id: $where; then run install-host.sh --host-agent <copy> --kernel PATH there (docs/operate/sandbox-service/template-hosts.md), which also re-installs it over a running agent; delete the copy)"
   done
 }
 

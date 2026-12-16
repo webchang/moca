@@ -185,11 +185,30 @@ export interface SbxSetting {
   writer: string;
 }
 
+/**
+ * The answering replica's heap and cgroup memory (openapi RuntimeRead, API 1.58.0, #1332): bytes,
+ * measured at `readAt` (epoch seconds), not settings. `memoryMax` is `'max'` for no limit;
+ * `memoryCurrent` is the cgroup's whole charge (page cache and kernel memory included), not the
+ * process's RSS; a cgroup value is null when the control plane could not read it.
+ */
+export interface SbxRuntimeRead {
+  heap: { heapSizeLimit: number; usedHeapSize: number; totalHeapSize: number };
+  cgroup: { memoryMax: number | 'max' | null; memoryCurrent: number | null };
+  readAt: number;
+}
+
 /** `GET /v1/admin/settings`: the settings, with the policy's digest and record (null: no store). */
 export interface SbxSettingsView {
   schema: string;
+  /**
+   * The control plane's version, as GET /v1/discovery advertises it (API 1.59.0, #1345): `dev`
+   * for a build without a release version, null where it reports none. Absent before 1.59.0.
+   */
+  version?: string | null;
   policy: { digest: string; record: string } | null;
   settings: SbxSetting[];
+  /** Absent from a control plane before API 1.58.0. */
+  runtime?: SbxRuntimeRead;
 }
 
 /** Why placement left a wanted build waiting (openapi ReadinessReason, template lifecycle spec §6.2). */
@@ -330,6 +349,11 @@ export interface SbxTagsMoved {
 /** One KVM host as `GET /v1/templates` reports it (template lifecycle spec §6.2). */
 export interface SbxHost {
   id: string;
+  /**
+   * The moca commit this host's agent IS (its inventory's version): beside the control
+   * plane's own /v1/discovery version, a version skew is a query. Absent from an older agent.
+   */
+  version?: string;
   active: { limit: number; used: number };
   idleLimitSeconds: number;
   /**

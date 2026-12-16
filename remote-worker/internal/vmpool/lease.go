@@ -659,6 +659,7 @@ func (p *pool) normaliseLease(ctx context.Context, rp *runPool, vm VM, ph *Phase
 		CapBytes:           OutputCapBytes,
 		Lease:              true,
 		NormaliseWorkspace: true,
+		FPROrder:           p.cfg.leaseFPROrder(),
 	}, discardingSink{})
 	if ph != nil {
 		ph.Normalise = p.clk.Now().Sub(t0)
@@ -807,6 +808,7 @@ func (p *pool) runLease(ctx, runCtx context.Context, rp *runPool, vm VM, e Exec,
 		Abort:     abort, // nil for a process kind
 		// Every lease request restarts the guest's idle page-cache drop (F1).
 		CacheDropAfterS: leaseCacheDropS(p.cfg.leaseCacheDrop(e)),
+		FPROrder:        p.cfg.leaseFPROrder(),
 	}
 	if e.Kind == ExecKindProcessStart {
 		c.MaxProcesses = p.cfg.LeaseMaxProcesses
@@ -883,6 +885,7 @@ func (p *pool) runLease(ctx, runCtx context.Context, rp *runPool, vm VM, e Exec,
 	switch {
 	case !live:
 	case reason != "":
+		l.lastEnd = now // a command was running (its own, or one a cut ended): idle=0s
 		v = p.endLeaseLocked(rp, reason)
 	case p.closed:
 		v = p.detachLeaseLocked(rp)
@@ -983,9 +986,23 @@ func (p *pool) endLeaseLocked(rp *runPool, reason LeaseEndReason) *leaseVictim {
 	// Idle clocks (StandbyIdle, WorkspaceIdle) run from the lease's end, not its last
 	// Exec's start (Review Focus 5).
 	rp.lastExec = now
-	log.Printf("vmpool: lease end workspace_key=%q vm=%s mode=%s reason=%s age=%s%s",
-		rp.key, vmID(l.vm), l.mode, reason, age.Round(time.Millisecond), trackedAuditField(l.tracked))
+	log.Printf("vmpool: lease end workspace_key=%q vm=%s mode=%s reason=%s age=%s%s%s",
+		rp.key, vmID(l.vm), l.mode, reason, age.Round(time.Millisecond),
+		leaseEndFacts(l, now, p.leaseChargeLocked(l)), trackedAuditField(l.tracked))
+	// The next Exec on this run is cold because of this end (ColdLeaseEnded).
+	rp.leaseEnded = true
 	return v
+}
+
+// leaseEndFacts is the lease end line's idle, idle_timeout and charge_mib fields: how long
+// the lease sat idle before it ended (from its last Exec's end, or its start before then,
+// whatever the reason; 0s when a command was running as it ended: its own Exec ending it,
+// or a reset or mode change cutting one), the idle timeout that applied, and what the lease was
+// charged against the budget in MiB (its last sample with headroom, or LeaseStartBytes
+// before the first sample).
+func leaseEndFacts(l *vmLease, now time.Time, charge int64) string {
+	idle := now.Sub(l.lastEnd).Round(time.Millisecond)
+	return fmt.Sprintf(" idle=%s idle_timeout=%s charge_mib=%d", idle, l.idle, charge>>20)
 }
 
 // detachLeaseLocked takes rp's lease VM off the run without recording an end: the
