@@ -37,7 +37,7 @@ not its client runs commands. The rest of this page is what a client sends.
 
 The relay accepts two kinds of direct-client credential, each checked on its own:
 
-- **A sandbox token** (SBX0): a short-lived signed JWT for one sandbox, from `mocactl sbx token`.
+- **A sandbox token** (Moca Sandbox): a short-lived signed JWT for one sandbox, from `mocactl sbx token`.
   Most of this guide is about it.
 - **A per-client token** (MOCA rigs, demo-grade): a static token the operator lists in the relay's
   `MOCA_RELAY_CLIENT_TOKENS`, held to one worker and one `workspace_key` prefix, reached through an
@@ -453,7 +453,7 @@ The lifetimes and their defaults are in [Limits](../concepts/limits.md).
 
 ## Per-client tokens on a MOCA rig
 
-A MOCA relay without the SBX0 control plane can still admit a few trusted direct clients (a
+A MOCA relay without the Moca Sandbox control plane can still admit a few trusted direct clients (a
 developer's own code, a local MCP server, a coding agent through `sbx`) with per-client tokens.
 These are a demo-grade stand-in for sandbox tokens, not that design: static, never refreshed, and
 not JWTs.
@@ -478,7 +478,7 @@ not JWTs.
   token; still send `timeout_s` (0 means the worker's 30-minute default, capped at 2 hours).
 - `PERMISSION_DENIED` means the `sandbox_id` is not your token's worker, the `workspace_key` is not
   under your prefix, or you aborted an Exec that you did not start. `UNAUTHENTICATED` means a
-  missing or unknown token. The SBX0-only codes (`RESOURCE_EXHAUSTED` busy, `DEADLINE_EXCEEDED`
+  missing or unknown token. The Moca Sandbox-only codes (`RESOURCE_EXHAUSTED` busy, `DEADLINE_EXCEEDED`
   token expiry) do not apply, and no audit line is written.
 - [`remote-worker/cmd/sbx`](../../../remote-worker/cmd/sbx) is a static Go build of `sbx.py` for this
   path (`SBX_TOKEN` or `SBX_TOKEN_FILE`), for an agent container with no Python.
@@ -494,7 +494,7 @@ MOCA_RELAY_CLIENT_TOKENS=moca_microvm_0:sbx-alice-:<openssl rand -hex 32>,moca_m
 - **Tokens** must be at least 32 characters, distinct from each other, and distinct from
   `MOCA_RELAY_EXEC_TOKEN` and every `SH_RELAY_TOKEN*`. The relay refuses to start otherwise, naming
   the entry but never the token.
-- **They are checked independently of SBX0's keyset**: after the harness's exec token and before a
+- **They are checked independently of Moca Sandbox's keyset**: after the harness's exec token and before a
   sandbox token. A relay may carry both. Client tokens alone are not a boot credential: the relay
   still needs `MOCA_RELAY_EXEC_TOKEN` or `SH_SANDBOX_TOKEN_PUBLIC_KEYS`.
 - **Apply** a change by restarting `sh-relay`.
