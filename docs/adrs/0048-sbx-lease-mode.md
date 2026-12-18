@@ -1,6 +1,6 @@
 # ADR-0048: An opt-in lease mode for SBX sandboxes — a warm guest between Execs, with process survival as a separate, explicit level
 
-- **Status:** Accepted (2026-11-15; implemented by #706, #763, #802, #808, #814). Level 1 (`lease`) is allowed by default from v0.12.0, after [docs/notes/sandbox-security-review.md](../notes/sandbox-security-review.md) §6 was signed off on 2026-12-01 (#844); a sandbox is still `per-exec` unless its owner picks `lease`. Level 2 (`lease+processes`) stays off until §7 is signed off (v0.13.0) <!-- Proposed → Accepted → Superseded by ADR-NNNN / Deprecated -->
+- **Status:** Accepted (2026-11-15; implemented by #706, #763, #802, #808, #814). Level 1 (`lease`) is allowed by default from v0.12.0, after [docs/notes/sandbox-security-review.md](../notes/sandbox-security-review.md) §6 was signed off on 2026-12-01 (#844); a sandbox is still `per-exec` unless its owner picks `lease`. Level 2 (`lease+processes`) is allowed by default from v0.13.0, after §7 was signed off on 2026-12-11 <!-- Proposed → Accepted → Superseded by ADR-NNNN / Deprecated -->
 - **Date:** 2026-11-08
 - **Deciders:** MOCA team
 - **Spec:** [`../specs/2026-11-08-sbx-lease-mode-design.md`](../specs/2026-11-08-sbx-lease-mode-design.md)
@@ -74,8 +74,9 @@ Decisions taken during design, each recorded in the spec with its section:
    ends. E17 measures how often. _(user)_
 8. **The mode can change on a live sandbox, by its owner only, through `mocactl`**, with the user API
    token. The agent gets no tool to change the mode. An upgrade needs a TTY. Operator policy decides
-   which modes users may choose. Level 2 stays off until its security review. _(user: live switch,
-   user-only; TTY and policy gate: our call)_
+   which modes users may choose. Level 2 stayed off until its security review (§7, signed off
+   2026-12-11); it is allowed by default from v0.13.0. _(user: live switch, user-only; TTY and
+   policy gate: our call)_
 9. **The mode reaches the worker in the sandbox token.** The `mode` and `mode_epoch` claims are set
    on every frame by the relay, which overwrites client values. The worker refuses a stale epoch,
    keeps the epoch on disk across restarts, and fails closed to `per-exec`. A downgrade takes effect

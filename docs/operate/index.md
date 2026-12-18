@@ -2,75 +2,73 @@
 title: Deploy and operate
 sidebar_label: Deploy and operate
 sidebar_position: 4
-description: Choose which moca deployment to run for the harness, the sandbox service or both, and what each one needs.
+description: What a Moca Sandbox deployment runs, where it runs, and where to start installing and operating it.
 doc_type: navigation
 audience: [operator]
-capability: both
+capability: sandbox
 ---
 
 # Deploy and operate
 
-This section is for **platform and operations engineers** who install, upgrade and run moca. If
-you only _use_ moca, start at [Get started](../get-started/index.md) instead.
+This section is for **platform and operations engineers** who install, upgrade and run Moca
+Sandbox. If you only _use_ Moca Sandbox, start at [Get started](../get-started/index.md) instead.
 
-Moca has two capabilities, each with its own deployment paths. You can deploy the sandbox service
-without the harness, and the harness without the sandbox service. The `combined` profile runs both
-on one control plane.
+Moca Sandbox is in **Preview**: it is implemented but not yet declared Stable, and its interfaces
+and limits may change.
 
-## Choose a deployment
+## What you deploy
 
-| Deployment                                                                                             | Delivers                           | Label                            | Runs on                                                           | You need                                                                                                                                 |
-| ------------------------------------------------------------------------------------------------------ | ---------------------------------- | -------------------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| [Docker Compose](harness/compose.md)                                                                   | Harness (trial)                    | Preview, trial only              | A dev machine                                                     | Docker or podman's `docker` CLI with Compose, `curl`, a model credential                                                                 |
-| [Single VM](harness/single-vm.md)                                                                      | Harness                            | Preview                          | One Linux VM                                                      | systemd 247+, podman with netavark `isolate=strict`, `nft`, Node.js 22+, pnpm 9+, a built workspace, root. Verified on Amazon Linux 2023 |
-| [Kubernetes and OpenShift](harness/kubernetes.md)                                                      | Harness                            | Preview, first target for Stable | Kind 0.24+ or OpenShift (accepted on 4.20.8)                      | A NetworkPolicy-enforcing CNI. Kind also needs Docker, `kubectl`, `jq`, `openssl` and `sha256sum` or `shasum`                            |
-| [MicroVM tier (P4)](harness/microvm-tier.md)                                                           | The harness's microVM sandbox tier | Preview                          | A KVM host attached to a VM deployment, or to an in-cluster relay | `/dev/kvm`, cgroups v2, no swap, Firecracker and jailer                                                                                  |
-| [Sandbox service](sandbox-service/install.md)                                                          | Sandbox service                    | Preview                          | A dedicated OpenShift namespace plus KVM hosts                    | `kubectl` with edit rights in the namespace, `jq`, OpenSSL 1.1.1+, three distinct route hosts, a GitHub OAuth app (device flow)          |
-| [One control plane for both](sandbox-service/settings.md#one-control-plane-for-sessions-and-sandboxes) | Harness and sandbox service        | Preview                          | An OpenShift namespace of its own, plus KVM hosts                 | Everything the sandbox service needs, a fourth route host, and images pinned by digest. Egress credentials aren't supported here yet     |
+A Moca Sandbox deployment has two sides.
 
-Some deployments are not supported:
+**In one OpenShift namespace** (`deploy/sbx/setup.sh` applies it):
 
-- **MicroVMs inside a Kubernetes cluster.** The KVM host always stays outside the cluster.
-- **MicroVMs or the P6 runtime on macOS or Windows.** On a dev machine, use Docker Compose or Kind,
-  which use container sandboxes.
-- **The sandbox service on Compose or Kind.** Only the OpenShift overlays set the `sandbox` route
-  profile.
+- **The control plane** (`@moca/control-plane`, on the `sandbox` route profile). It handles login,
+  users, templates and the sandbox resource, and mints the tokens clients and workers use.
+- **The sandbox relay** (`@moca/sandbox-relay`). Workers on the KVM hosts dial in to it, and it
+  routes each client's `Exec` to the right worker.
+- **Redis.** It holds the sandbox records, the logins and the workers' presence. With the template
+  store on, the store itself is a volume of its own.
 
-## The pieces you are running
+Clients reach the namespace through three OpenShift Routes:
 
-| Component                                                               | Harness                                                                                                    | Sandbox service                                                                               |
-| ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| Supervisor and warm workers (`@moca/supervisor`, `@moca/server`)        | yes                                                                                                        | `combined` only                                                                               |
-| Control plane (`@moca/control-plane`), route profile `SH_ROUTE_PROFILE` | `harness` (the default)                                                                                    | `sandbox` (or `combined`)                                                                     |
-| Sandbox relay (`@moca/sandbox-relay`)                                   | yes                                                                                                        | yes                                                                                           |
-| Redis                                                                   | sessions                                                                                                   | the sandbox service's state                                                                   |
-| Sandbox workers (Go, `remote-worker/`)                                  | container `remote-worker` (image `ghcr.io/rossoctl/moca-remote-worker`), or `microvm-worker` on a KVM host | a host build of `microvm-worker` on each KVM host (`SBX_WORKER_BIN`), one worker per template |
+- **api**: edge TLS, for the control plane;
+- **attach**: passthrough, for the KVM hosts' workers;
+- **exec**: passthrough, for clients' `Exec` calls.
 
-Default ports for the harness:
+**On each Linux host with KVM**, outside the cluster (`deploy/sbx/install-host.sh` installs them):
 
-| Port | Service                                                                                    |
-| ---- | ------------------------------------------------------------------------------------------ |
-| 8080 | Supervisor (data plane)                                                                    |
-| 8081 | Supervisor admin (`/metrics`, `/healthz`, `/readyz`)                                       |
-| 9443 | Relay attach (sandboxes dial in). The code default is 8443; the shipped templates use 9443 |
-| 9444 | Relay `SandboxExec` (workers)                                                              |
-| 6379 | Redis (never published)                                                                    |
+- **A worker per template.** Moca Sandbox's own build of `microvm-worker`
+  (`SBX_WORKER_BIN`). It runs each command in a fresh Firecracker microVM restored from the
+  template's golden snapshot.
+- **The egress proxy** (`moca-egress`), which is all a guest can reach.
+- **The janitor**, which frees the workspaces of ended sandboxes.
+- **Optional: the host agent**, on a template host. It builds the templates users make and can
+  install their workers itself.
 
-Compose publishes the control plane on 8090. The sandbox service is reached through three
-OpenShift Routes:
+## Start here
 
-- **api**: edge TLS;
-- **attach**: passthrough;
-- **exec**: passthrough.
+| I want to…                                              | Go to                                                                                                                                      |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Install Moca Sandbox                                    | [Install Moca Sandbox](sandbox-service/install.md)                                                                                         |
+| Look up a `setup.sh` input, or what a host install does | [Moca Sandbox settings](sandbox-service/settings.md)                                                                                       |
+| Give every user a template                              | [Offer templates to every user](sandbox-service/offer-templates.md)                                                                        |
+| Run it day to day: users, templates, keys, outages      | [Moca Sandbox runbook](sandbox-service/runbook.md)                                                                                         |
+| Upgrade it                                              | [Upgrading](sandbox-service/runbook.md#2-upgrading) and [the upgrade notes](sandbox-service/upgrade-notes.md)                              |
+| Harden it                                               | [Hardening checklist](sandbox-service/hardening.md)                                                                                        |
+| Let users make their own templates                      | [Template hosts and auto-install](sandbox-service/template-hosts.md), [Template policy and provenance](sandbox-service/template-policy.md) |
+| Control what guests may reach, and their credentials    | [Guest egress and credentials](sandbox-service/guest-egress.md)                                                                            |
+| Look into a user's problem                              | [Diagnose a user's issue](sandbox-service/diagnose-issues.md)                                                                              |
+| Tune a KVM host                                         | [KVM host tuning and sampling](sandbox-service/host-tuning.md)                                                                             |
+| Check a live deployment end to end                      | [Live smoke and template checks](sandbox-service/live-checks.md)                                                                           |
+| Let users log in with your own SSO, not GitHub          | [Logging in with an OIDC provider](oidc-login.md)                                                                                          |
 
-## After install
+Each page lists what it needs before its first step. For what the deployment isolates, and what it
+doesn't, see the [security model](../reference/security-model.md). Who may do what is in
+[Users, enrollment and roles](../reference/users-and-roles.md). Every environment variable is in
+the [configuration reference](../reference/configuration.md).
 
-- [Day-2 operations](day-2/index.md): observability, sizing and scaling, upgrades,
-  Redis backup, hardening, troubleshooting.
-- [Security model](../reference/security-model.md): what each deployment isolates, and what it doesn't.
-- [Sandbox service runbook](sandbox-service/runbook.md): users, templates, key rotation, outages.
-- [Offer templates to every user](sandbox-service/offer-templates.md): declared templates, and
-  deployment-visible ones in the template store.
-- [Sandbox service settings](sandbox-service/settings.md): every `setup.sh` input, and what
-  `install-host.sh` installs on a KVM host.
-- [Configuration reference](../reference/configuration.md): every environment variable.
+## Not supported
+
+- **MicroVMs inside a Kubernetes cluster.** The KVM hosts always stay outside the cluster.
+- **MicroVMs on macOS or Windows.** The KVM hosts must be Linux.
+- **Moca Sandbox on Docker Compose or Kind.** Only the OpenShift overlays serve it.

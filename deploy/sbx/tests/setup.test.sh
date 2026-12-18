@@ -336,6 +336,11 @@ refusals=(
   'export SBX_LEASE_CACHE_DROP_CEILING_S=060 => SBX_LEASE_CACHE_DROP_CEILING_S must be'
   'export SBX_LEASE_CACHE_DROP_CEILING_S=30m => SBX_LEASE_CACHE_DROP_CEILING_S must be'
   'export SBX_LEASE_CACHE_DROP_CEILING_S=86401 => SBX_LEASE_CACHE_DROP_CEILING_S must be a whole number of seconds, 30-86400'
+  'export SBX_LEASE_FPR_ORDER=11 => SBX_LEASE_FPR_ORDER must be a page order from 0 to 10, or kernel'
+  'export SBX_LEASE_FPR_ORDER=-1 => SBX_LEASE_FPR_ORDER must be'
+  'export SBX_LEASE_FPR_ORDER=04 => SBX_LEASE_FPR_ORDER must be'
+  'export SBX_LEASE_FPR_ORDER=4.5 => SBX_LEASE_FPR_ORDER must be'
+  'export SBX_LEASE_FPR_ORDER=Kernel => SBX_LEASE_FPR_ORDER must be'
   'export SBX_MODES_ALLOWED=per-exec,lease SBX_IDLE_CEILING_S=3600 SBX_JANITOR_WAIT_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed the token lifetime plus the 30 s leeway plus SBX_IDLE_CEILING_S \(4530 s\) when a lease mode is allowed'
   'export SBX_MODES_ALLOWED=lease+processes SBX_IDLE_CEILING_S=2700 SBX_JANITOR_WAIT_MINUTES=60 => SBX_JANITOR_WAIT_MINUTES \(3600 s\) must exceed .* \(3630 s\)'
   'export SBX_TOKEN_TTL_MINUTES=60 SBX_JANITOR_WAIT_MINUTES=61 => SBX_JANITOR_WAIT_MINUTES \(3660 s\) must exceed .* \(5430 s\)'
@@ -531,6 +536,7 @@ grep -qx 'SH_WORKSPACE_IMAGE_MB=2048' "$W/worker.env" || fail 'worker bundle ima
 grep -qx 'SH_LEASE_IDLE_CEILING_S=1800' "$W/worker.env" || fail 'worker bundle idle ceiling is not the default 1800'
 grep -qx 'SH_LEASE_CACHE_DROP_S=30' "$W/worker.env" || fail 'worker bundle cache drop is not the default 30'
 grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=1800' "$W/worker.env" || fail 'worker bundle cache drop ceiling is not the default 1800'
+grep -qx 'SH_LEASE_FPR_ORDER=4' "$W/worker.env" || fail 'worker bundle page order is not the default 4'
 [[ -f "$W/relay-ca.crt" ]] || fail 'self-signed attach certificate not shipped in the worker bundle'
 [[ "$(stat -c %a "$W/worker.env" 2>/dev/null || stat -f %Lp "$W/worker.env")" == 600 ]] || fail 'worker.env is not 0600'
 pass 'writes 0600 worker bundles in the P6.2 format, with the idle derived from the lifetime and the image size'
@@ -999,6 +1005,31 @@ grep -qx 'SH_LEASE_CACHE_DROP_CEILING_S=1800' "$GEN/workers/sbx_default/worker.e
 render
 [[ "$(pod_hash moca-control-plane)" == "$cp_hash" ]] || fail 'the hash did not return with the default cache drop ceiling'
 pass 'SBX_LEASE_CACHE_DROP_CEILING_S reaches sbx-settings and every worker bundle, moves the hash, and a change names the hosts'
+
+# 4d. SBX_LEASE_FPR_ORDER (#1349) reaches every worker bundle as SH_LEASE_FPR_ORDER, kernel
+# included, and is the workers' alone: the control plane's settings and hash do not move. A running
+# worker keeps its old order until install-host.sh is re-run, so a change warns and names the hosts.
+run_setup export SBX_LEASE_FPR_ORDER=kernel || fail 'a run with the kernel page order failed'
+for w in sbx_default sbx_py312; do
+  grep -qx 'SH_LEASE_FPR_ORDER=kernel' "$GEN/workers/$w/worker.env" || fail "the $w bundle's page order is not kernel"
+  [[ "$(grep -c '^SH_LEASE_FPR_ORDER=' "$GEN/workers/$w/worker.env")" == 1 ]] || fail "the $w bundle has the page order twice"
+done
+grep -q 'WARNING: SH_LEASE_FPR_ORDER changes from 4 to kernel' "$TMP/out" ||
+  fail 'a page order change does not warn, naming SH_LEASE_FPR_ORDER and both values'
+grep -q 'WARNING: SH_LEASE_FPR_ORDER changed: re-run deploy/sbx/install-host.sh now on the host of each of: sbx_default sbx_py312' "$TMP/out" ||
+  fail 'a page order change does not end by naming the hosts to reinstall'
+render
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash" ]] || fail 'the page order moved the control plane hash'
+run_setup export SBX_LEASE_FPR_ORDER=kernel || fail 'a re-run with the same page order failed'
+! grep -q 'SH_LEASE_FPR_ORDER' "$TMP/out" || fail 'an unchanged page order still warns'
+# 0 is an order, not "unset": the operator's case for the most freed memory.
+run_setup export SBX_LEASE_FPR_ORDER=0 || fail 'a run with page order 0 failed'
+grep -qx 'SH_LEASE_FPR_ORDER=0' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle page order is not 0'
+grep -q 'WARNING: SH_LEASE_FPR_ORDER changes from kernel to 0' "$TMP/out" || fail 'the page order change to 0 does not warn'
+run_setup true || fail 'the run back to the default page order failed'
+grep -qx 'SH_LEASE_FPR_ORDER=4' "$GEN/workers/sbx_default/worker.env" || fail 'the bundle page order did not return to 4'
+grep -q 'WARNING: SH_LEASE_FPR_ORDER changes from 0 to 4' "$TMP/out" || fail 'the page order back to 4 does not warn'
+pass 'SBX_LEASE_FPR_ORDER reaches every worker bundle, kernel included, and a change names the hosts to reinstall'
 
 # 4c''. A running worker keeps the SH_LEASE_IDLE_CEILING_S it was installed with until install-host.sh
 # is re-run on its host, so a ceiling change names the hosts to reinstall. A warning, not a refusal:
@@ -1873,7 +1904,7 @@ ta="$(secret_val sbx-template-hosts SH_HOST_TOKEN_KVM_A)" tb="$(secret_val sbx-t
 [[ "$ta" =~ ^[0-9a-f]{64}$ && "$tb" =~ ^[0-9a-f]{64}$ && "$ta" != "$tb" ]] || fail 'host tokens are not distinct 64-hex values'
 jq -e '.metadata.labels["sbx.moca.dev/setup"] == "true"' "$MOCK_STATE/secret-sbx-template-hosts.json" >/dev/null || fail 'sbx-template-hosts is not labelled'
 HB="$GEN/host-agent/kvm-a"
-[[ "$(cat "$HB/host-agent.env")" == $'SBX_API_URL=https://sbx-api.apps.example.invalid\nSBX_HOST_ID=kvm-a\nSBX_ACTIVE_LIMIT=8\nSBX_AGENT_INSTALL=0' ]] || fail "host-agent.env: $(cat "$HB/host-agent.env")"
+[[ "$(cat "$HB/host-agent.env")" == $'SBX_API_URL=https://sbx-api.apps.example.invalid\nSBX_HOST_ID=kvm-a\nSBX_ACTIVE_LIMIT=8\nSBX_AGENT_INSTALL=0\nBUILD_VM_MEMORY_BOUND=required' ]] || fail "host-agent.env: $(cat "$HB/host-agent.env")"
 [[ ! -e "$HB/worker-defaults.env" && ! -e "$HB/relay-ca.crt" ]] || fail 'auto-install off wrote the worker defaults into the host bundle'
 [[ "$(cat "$HB/host-agent.token")" == "$ta" && "$(mode "$HB")" == 700 && "$(mode "$HB/host-agent.token")" == 600 ]] || fail 'the host-agent bundle'
 for v in "$ta" "$tb"; do ! grep -qF "$v" "$MOCK_LOG" "$TMP/out" "$HB/host-agent.env" || fail 'a host token reached argv, the log or the env file'; done
@@ -1894,6 +1925,22 @@ done
 ! run_setup export SBX_HOST_ACTIVE_LIMIT=4 || fail 'SBX_HOST_ACTIVE_LIMIT without the store was accepted'
 grep -q 'SBX_HOST_ACTIVE_LIMIT needs SBX_TEMPLATE_STORE=1' "$TMP/out" || fail "SBX_HOST_ACTIVE_LIMIT without the store: $(cat "$TMP/out")"
 pass 'SBX_HOST_ACTIVE_LIMIT is each host bundle'"'"'s SBX_ACTIVE_LIMIT (default 8), 1-9999, only with the store'
+# SBX_BUILD_VM_MEMORY_BOUND (#1320) sets each bundle's BUILD_VM_MEMORY_BOUND (default required, above),
+# and any other value is refused before anything is applied or written.
+run_setup "${ST[@]}" SBX_BUILD_VM_MEMORY_BOUND=auto || fail "SBX_BUILD_VM_MEMORY_BOUND=auto failed: $(cat "$TMP/out")"
+for id in kvm-a host-1; do
+  [[ "$(tail -1 "$GEN/host-agent/$id/host-agent.env")" == BUILD_VM_MEMORY_BOUND=auto && "$(grep -c '^BUILD_VM_MEMORY_BOUND=' "$GEN/host-agent/$id/host-agent.env")" == 1 ]] ||
+    fail "SBX_BUILD_VM_MEMORY_BOUND=auto is not the bundle's BUILD_VM_MEMORY_BOUND of $id: $(cat "$GEN/host-agent/$id/host-agent.env")"
+done
+[[ "$(pod_hash moca-control-plane)" == "$h1" ]] || fail 'SBX_BUILD_VM_MEMORY_BOUND rolled the control plane (it is a host setting alone)'
+cp "$GEN/host-agent/kvm-a/host-agent.env" "$TMP/bound-auto.env"
+refuse_each ': >"$MOCK_LOG"' "export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='kvm-a host-1' " \
+  'SBX_BUILD_VM_MEMORY_BOUND=yes => SBX_BUILD_VM_MEMORY_BOUND must be unset, required, auto or off' \
+  'SBX_BUILD_VM_MEMORY_BOUND=Required => SBX_BUILD_VM_MEMORY_BOUND must be unset, required, auto or off'
+cmp -s "$TMP/bound-auto.env" "$GEN/host-agent/kvm-a/host-agent.env" || fail "a refused SBX_BUILD_VM_MEMORY_BOUND rewrote the bundle: $(cat "$GEN/host-agent/kvm-a/host-agent.env")"
+! run_setup export SBX_BUILD_VM_MEMORY_BOUND=off || fail 'SBX_BUILD_VM_MEMORY_BOUND without the store was accepted'
+grep -q 'SBX_BUILD_VM_MEMORY_BOUND needs SBX_TEMPLATE_STORE=1' "$TMP/out" || fail "SBX_BUILD_VM_MEMORY_BOUND without the store: $(cat "$TMP/out")"
+pass 'SBX_BUILD_VM_MEMORY_BOUND is each host bundle'"'"'s BUILD_VM_MEMORY_BOUND (default required); another value is refused before anything is written, and it needs the store'
 run_setup "${ST[@]}" || fail 'store re-run'
 [[ "$(secret_val sbx-template-hosts SH_HOST_TOKEN_KVM_A)" == "$ta" ]] || fail 'a re-run rotated a host token'
 render
@@ -1965,11 +2012,11 @@ render
 ai_cp1="$(pod_hash moca-control-plane)" ai_relay1="$(pod_hash sandbox-relay)"
 for id in kvm-a host-1; do
   HB="$GEN/host-agent/$id" WD="$GEN/host-agent/$id/worker-defaults.env"
-  [[ "$(cat "$HB/host-agent.env")" == "SBX_API_URL=https://sbx-api.apps.example.invalid"$'\n'"SBX_HOST_ID=$id"$'\n'"SBX_ACTIVE_LIMIT=8"$'\n'"SBX_AGENT_INSTALL=1" ]] ||
+  [[ "$(cat "$HB/host-agent.env")" == "SBX_API_URL=https://sbx-api.apps.example.invalid"$'\n'"SBX_HOST_ID=$id"$'\n'"SBX_ACTIVE_LIMIT=8"$'\n'"SBX_AGENT_INSTALL=1"$'\n'"BUILD_VM_MEMORY_BOUND=required" ]] ||
     fail "auto-install on, host-agent.env of $id: $(cat "$HB/host-agent.env")"
   [[ -f "$WD" && "$(mode "$WD")" == 600 ]] || fail "no 0600 worker-defaults.env in the bundle of host $id"
-  [[ "$(cut -d= -f1 "$WD" | tr '\n' ' ')" == 'RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S ' ]] ||
-    fail "worker-defaults.env of $id does not hold exactly install-host.sh's seven keys: $(cut -d= -f1 "$WD" | tr '\n' ' ')"
+  [[ "$(cut -d= -f1 "$WD" | tr '\n' ' ')" == 'RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S SH_LEASE_FPR_ORDER ' ]] ||
+    fail "worker-defaults.env of $id does not hold exactly install-host.sh's eight keys: $(cut -d= -f1 "$WD" | tr '\n' ' ')"
   # The same values as the curated worker bundles, less the worker's own id and token.
   [[ "$(cat "$WD")" == "$(grep -vE '^SANDBOX_(ID|TOKEN)=' "$GEN/workers/sbx_default/worker.env")" ]] ||
     fail "worker-defaults.env of $id differs from a worker bundle's settings: $(cat "$WD")"
@@ -1983,14 +2030,14 @@ run_setup "${AI[@]}" SBX_WORKER_TOKEN_TTL_S=3600 || fail "auto-install on with a
 render
 [[ "$(pod_hash moca-control-plane)" != "$ai_cp1" && "$(pod_hash sandbox-relay)" == "$ai_relay1" ]] ||
   fail 'a token lifetime must roll the control plane alone (the relay does not read it)'
-pass 'auto-install on: SH_WORKER_TOKENS=1 for both, SBX_AGENT_INSTALL=1, a 0600 worker-defaults.env with exactly the seven keys a worker bundle has, the attach CA, and SBX_WORKER_TOKEN_TTL_S passed through'
+pass 'auto-install on: SH_WORKER_TOKENS=1 for both, SBX_AGENT_INSTALL=1, a 0600 worker-defaults.env with exactly the eight keys a worker bundle has, the attach CA, and SBX_WORKER_TOKEN_TTL_S passed through'
 
 run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATE_HOSTS='kvm-a host-1' || fail "auto-install back off failed: $(cat "$TMP/out")"
 ! jq -e '.data | has("SH_WORKER_TOKENS")' "$MOCK_STATE/configmap-sbx-settings.json" >/dev/null || fail 'turning auto-install off kept SH_WORKER_TOKENS'
 ! jq -e '.data | has("SH_WORKER_TOKEN_TTL_SECONDS")' "$MOCK_STATE/configmap-sbx-settings.json" >/dev/null || fail 'turning auto-install off kept SH_WORKER_TOKEN_TTL_SECONDS'
 for id in kvm-a host-1; do
   HB="$GEN/host-agent/$id"
-  [[ "$(tail -1 "$HB/host-agent.env")" == SBX_AGENT_INSTALL=0 ]] || fail "auto-install back off, host-agent.env of $id: $(cat "$HB/host-agent.env")"
+  grep -qx SBX_AGENT_INSTALL=0 "$HB/host-agent.env" && ! grep -q '^SBX_AGENT_INSTALL=1' "$HB/host-agent.env" || fail "auto-install back off, host-agent.env of $id: $(cat "$HB/host-agent.env")"
   [[ ! -e "$HB/worker-defaults.env" && ! -e "$HB/relay-ca.crt" ]] || fail "turning auto-install off left the worker defaults in the bundle of host $id"
 done
 render
@@ -2355,36 +2402,6 @@ grep -q 'SBX_TEST_USERS is not supported with SBX_PROFILE=combined' "$TMP/out" |
 ! grep -qE 'apply|patch|delete' "$MOCK_LOG" || fail 'the combined refusal changed something first'
 pass 'SBX_TEST_USERS with SBX_PROFILE=combined: refused before anything applies'
 
-# 21. SBX_CP_MEMORY_MI: the control plane's memory limit, its request and Node's heap ceiling, together.
-# A burst of concurrent creates ran V8's default heap out at about half the base's 512Mi.
-cp_mem() { robj Deployment moca-control-plane | jq -r '.spec.template.spec.containers[] | select(.name == "control-plane") | [.resources.requests.memory, .resources.limits.memory, ([.env[]? | select(.name == "NODE_OPTIONS") | .value] | join(","))] | join(" ")'; }
-reset_state
-run_setup true || fail "the run without SBX_CP_MEMORY_MI failed: $(tail -2 "$TMP/out")"
-render; render_json
-[[ "$(cp_mem)" == '256Mi 512Mi ' ]] || fail "unset, the base's values should render with no NODE_OPTIONS: '$(cp_mem)'"
-cp_hash0="$(pod_hash moca-control-plane)" relay_hash0="$(pod_hash sandbox-relay)"
-run_setup export SBX_CP_MEMORY_MI=2048 || fail "SBX_CP_MEMORY_MI=2048 failed: $(tail -2 "$TMP/out")"
-render; render_json
-[[ "$(cp_mem)" == '1024Mi 2048Mi --max-old-space-size=1536' ]] || fail "2048: '$(cp_mem)'"
-[[ "$(pod_hash moca-control-plane)" == "$cp_hash0" && "$(pod_hash sandbox-relay)" == "$relay_hash0" ]] ||
-  fail 'SBX_CP_MEMORY_MI moved a settings hash: it is in no setting'
-[[ "$(robj Deployment moca-control-plane | jq -r '.spec.template.spec.containers[] | select(.name == "control-plane") | .resources.limits.cpu')" == 500m ]] ||
-  fail 'the CPU limit did not survive the merge'
-[[ "$(robj Deployment moca-control-plane | jq '[.spec.template.spec.containers[] | select(.name == "control-plane") | .env[] | select(.name == "SH_ROUTE_PROFILE")] | length')" == 1 ]] ||
-  fail 'the env merge lost the overlay settings'
-run_setup export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=700 || fail "an explicit heap failed: $(tail -2 "$TMP/out")"
-render; render_json
-[[ "$(cp_mem)" == '512Mi 1024Mi --max-old-space-size=700' ]] || fail "1024/700: '$(cp_mem)'"
-reset_state
-refuse_each reset_state '' \
-  'export SBX_CP_MEMORY_MI=256 => SBX_CP_MEMORY_MI must be the control plane.s memory limit in MiB, 512-16384' \
-  'export SBX_CP_MEMORY_MI=2Gi => SBX_CP_MEMORY_MI must be' \
-  'export SBX_CP_MEMORY_MI=20000 => SBX_CP_MEMORY_MI must be' \
-  'export SBX_CP_HEAP_MI=1024 => SBX_CP_HEAP_MI needs SBX_CP_MEMORY_MI' \
-  'export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=1024 => SBX_CP_HEAP_MI must be at least 256 and under SBX_CP_MEMORY_MI \(1024\)' \
-  'export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=128 => SBX_CP_HEAP_MI must be at least 256'
-pass 'SBX_CP_MEMORY_MI renders the limit, half as the request and NODE_OPTIONS (3/4 by default), moves no settings hash, keeps the rest; unset renders the base; bad values are refused before anything is applied'
-
 # #907: the workspace drive is each snapshot's (build-snapshot.sh --workspace-mb), so setup.sh no longer
 # refuses an SBX_WORKSPACE_IMAGE_MB above 2048: it is only the per-sandbox size of the disk check and the
 # bundle's legacy line, which install-host.sh replaces with the snapshot's drive.
@@ -2654,3 +2671,56 @@ pol_reset
 ! run_setup "${PS[@]}" "SBX_TEMPLATE_POLICY_FILE=$TMP/pol-wide.json" MOCK_NO_CP_POD=1 || fail 'no ready pod, yet the run passed'
 grep -q 'no ready moca-control-plane pod' "$TMP/out" && [[ -z "$(reqs)" ]] || fail "no ready pod: $(tail -2 "$TMP/out")"
 pass 'a PUT the control plane refuses, and no ready pod, fail the run with the reason, nothing written'
+
+# 23. SBX_CP_MEMORY_MI and SBX_CP_HEAP_MI (#1331): the control plane's memory limit, its request and
+# Node's heap ceiling, together. Unset, the base's values render and the entrypoint sizes the heap.
+cp_mem() { robj Deployment moca-control-plane | jq -r '.spec.template.spec.containers[] | select(.name == "control-plane") | [.resources.requests.memory, .resources.limits.memory, ([.env[]? | select(.name == "NODE_OPTIONS") | .value] | join(","))] | join(" ")'; }
+reset_state
+run_setup true || fail "the run without SBX_CP_MEMORY_MI failed: $(tail -2 "$TMP/out")"
+render; render_json
+[[ "$(cp_mem)" == '256Mi 512Mi ' ]] || fail "unset, the base's values should render with no NODE_OPTIONS: '$(cp_mem)'"
+cp_hash0="$(pod_hash moca-control-plane)" relay_hash0="$(pod_hash sandbox-relay)"
+run_setup export SBX_CP_MEMORY_MI=2048 || fail "SBX_CP_MEMORY_MI=2048 failed: $(tail -2 "$TMP/out")"
+render; render_json
+[[ "$(cp_mem)" == '1024Mi 2048Mi --max-old-space-size=1536' ]] || fail "2048: '$(cp_mem)'"
+[[ "$(pod_hash moca-control-plane)" == "$cp_hash0" && "$(pod_hash sandbox-relay)" == "$relay_hash0" ]] ||
+  fail 'SBX_CP_MEMORY_MI moved a settings hash: it is in no setting'
+[[ "$(robj Deployment moca-control-plane | jq -r '.spec.template.spec.containers[] | select(.name == "control-plane") | [.resources.requests.cpu, .resources.limits.cpu] | join(" ")')" == '100m 500m' ]] ||
+  fail 'the CPU request and limit did not survive the merge'
+[[ "$(robj Deployment moca-control-plane | jq '[.spec.template.spec.containers[] | select(.name == "control-plane") | .env[] | select(.name == "SH_ROUTE_PROFILE")] | length')" == 1 ]] ||
+  fail 'the env merge lost the overlay settings'
+[[ "$(robj Deployment moca-control-plane | jq '[.spec.template.spec.containers[] | select(.name == "control-plane") | .env[] | select(.name == "CONTAINER_MEMORY_LIMIT_MI")] | length')" == 1 ]] ||
+  fail "the env merge lost the entrypoint's Downward API limit"
+render_a="$(robj Deployment moca-control-plane)"
+run_setup export SBX_CP_MEMORY_MI=2048 || fail "the second SBX_CP_MEMORY_MI=2048 run failed: $(tail -2 "$TMP/out")"
+render; render_json
+[[ "$(robj Deployment moca-control-plane)" == "$render_a" ]] || fail 'the same input rendered another control plane'
+run_setup export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=700 || fail "an explicit heap failed: $(tail -2 "$TMP/out")"
+render; render_json
+[[ "$(cp_mem)" == '512Mi 1024Mi --max-old-space-size=700' ]] || fail "1024/700: '$(cp_mem)'"
+# The heap may reach three quarters of the limit, the entrypoint's own rule, and no further.
+run_setup export SBX_CP_MEMORY_MI=2048 SBX_CP_HEAP_MI=1536 || fail "2048/1536 (exactly 3/4) failed: $(tail -2 "$TMP/out")"
+render; render_json
+[[ "$(cp_mem)" == '1024Mi 2048Mi --max-old-space-size=1536' ]] || fail "2048/1536: '$(cp_mem)'"
+# A heap 1 MiB under the limit is refused, and the generated bundle and the cluster stay byte for byte.
+rm -rf "$TMP/gen-before"; cp -Rp "$GEN" "$TMP/gen-before"
+state_before="$(state_hash)" cms_before="$(cat "$MOCK_STATE"/configmap-*.json | { sha256sum 2>/dev/null || shasum -a 256; })"
+: >"$MOCK_LOG"
+! run_setup export SBX_CP_MEMORY_MI=512 SBX_CP_HEAP_MI=511 || fail '512/511 was accepted: the pod would be OOM-killed'
+grep -Eq "SBX_CP_HEAP_MI must be at least 256 and at most three quarters of SBX_CP_MEMORY_MI \\(512\\), 384 MiB \\(heap <= limit \\* 3 / 4.*got '511'" "$TMP/out" ||
+  fail "512/511 refused, but not with the three-quarters rule: $(tail -2 "$TMP/out")"
+! grep -qE 'apply|patch|delete' "$MOCK_LOG" || fail '512/511 changed something before refusing'
+diff -r "$TMP/gen-before" "$GEN" >/dev/null || fail 'the refused 512/511 run changed the generated bundle'
+[[ "$(state_hash)" == "$state_before" && "$(cat "$MOCK_STATE"/configmap-*.json | { sha256sum 2>/dev/null || shasum -a 256; })" == "$cms_before" ]] ||
+  fail 'the refused 512/511 run changed the Secrets or ConfigMaps'
+reset_state
+refuse_each reset_state '' \
+  'export SBX_CP_MEMORY_MI=256 => SBX_CP_MEMORY_MI must be the control plane.s memory limit in MiB, 512-16384' \
+  'export SBX_CP_MEMORY_MI=2Gi => SBX_CP_MEMORY_MI must be' \
+  'export SBX_CP_MEMORY_MI=20000 => SBX_CP_MEMORY_MI must be' \
+  'export SBX_CP_MEMORY_MI=01024 => SBX_CP_MEMORY_MI must be' \
+  'export SBX_CP_HEAP_MI=1024 => SBX_CP_HEAP_MI needs SBX_CP_MEMORY_MI' \
+  'export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=1024 => SBX_CP_HEAP_MI must be at least 256 and at most three quarters of SBX_CP_MEMORY_MI \(1024\), 768 MiB' \
+  'export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=128 => SBX_CP_HEAP_MI must be at least 256' \
+  'export SBX_CP_MEMORY_MI=2048 SBX_CP_HEAP_MI=1537 => SBX_CP_HEAP_MI must be at least 256 and at most three quarters of SBX_CP_MEMORY_MI \(2048\), 1536 MiB.*got .1537.'
+pass 'SBX_CP_MEMORY_MI renders the limit, half as the request and NODE_OPTIONS (3/4 by default), moves no settings hash, keeps the CPU values and the env; unset renders the base; a heap up to 3/4 of the limit is kept, above it (512/511, 2048/1537) refused with the bundle left byte for byte; bad values are refused before anything is applied'

@@ -1,7 +1,11 @@
+---
+sidebar_position: 5
+---
+
 # Multi-user
 
-> **Preview.** Describes the multi-user control plane (MU1) on `main` as of 2026-10-12. The stronger
-> per-session isolation in the MI1 design is mostly not implemented; see the end of this page.
+> **Preview.** The multi-user control plane is implemented but not yet declared Stable; interfaces
+> and limits may change. Known limits: [Isolation between users today](#isolation-between-users-today).
 
 Several people can share one deployment. The **control plane** is the part that knows who they are: it
 logs users in, records which sessions each owns, stores their credentials, and issues the short-lived
@@ -9,13 +13,14 @@ tokens the data plane trusts. `mocactl` is its terminal client.
 
 ## Identity and roles
 
-Login is the GitHub OAuth device flow (or an [OIDC provider](../../operate/oidc-login.md)); a user is identified as
+Login is the GitHub OAuth device flow (or an [OIDC provider](../../operate/harness/oidc-login.md)); a user is identified as
 `github:<id>` (or `oidc:<sub>`). A subject listed in `SH_ADMIN_SUBJECTS` has the `admin` role. With a template store
 (`SH_PROVENANCE_DIR`), an admin named there can also grant and revoke the role through `/v1/subjects`, and each
 request's roles are then evaluated at that request, not taken from the token; without one, a token's roles are fixed
 at its mint or refresh. The admin's powers on sessions are narrow: list another user's sessions (`?owner=`) and delete
 any config bundle. An admin does **not** bypass session ownership. See
-[Users, enrollment and roles](../../reference/users-and-roles.md).
+[Users, enrollment and roles](../../reference/users-and-roles.md) and
+[Users and roles on Moca Harness](../reference/users-and-roles.md).
 
 ## Tokens
 
@@ -66,8 +71,8 @@ can delete it.
 - A process shared between users holds no ambient credential under `MOCA_TENANCY=multi`, and the harness
   refuses a turn with no sandbox.
 - Sandboxes are **not** bound to users: a container sandbox serves whichever sessions are placed on it, and
-  there is no per-session sandbox grant. The MI1 design adds signed per-session grants, a credentialed
-  egress proxy and one-container-per-user sandboxes; none of that is implemented.
+  there is no per-session sandbox grant, no credentialed egress proxy and no one-container-per-user
+  sandbox. (A [workload](../how-to/workloads.md#own-sandboxes) can have sandboxes of its own, which
+  only its owner's runs use.)
 
-If your users do not trust each other, run one deployment (or at least one sandbox set) per trust domain
-until MI1 lands.
+If your users do not trust each other, run one deployment (or at least one sandbox set) per trust domain.

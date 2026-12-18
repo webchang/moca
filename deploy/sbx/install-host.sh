@@ -87,11 +87,11 @@
 #   install-host.sh --agent DIR --token-file $SBX_ENV_DIR/workers/<id>.token --snapshot IMAGE --no-wait [--no-egress] [--force]
 # DIR is the host bundle (the agent passes /etc/sbx/host-agent): worker-defaults.env holds the
 # deployment's worker settings, exactly RELAY_ADDR, RELAY_TLS, SH_WORKSPACE_IDLE, SH_WORKSPACE_IMAGE_MB,
-# SH_LEASE_IDLE_CEILING_S, SH_LEASE_CACHE_DROP_S and SH_LEASE_CACHE_DROP_CEILING_S (any other line, a
-# SANDBOX_TOKEN or SANDBOX_ID included, is refused, naming the key and not its value), checked by the
-# rules a bundle's worker.env is; relay-ca.crt, if present, is the relay's CA. The worker id is the
-# template record's `worker` ($SBX_SRV/templates/IMAGE.json, which must exist), and must be a
-# template worker's (sbx_<template>_<12 hex>). The token file must be exactly
+# SH_LEASE_IDLE_CEILING_S, SH_LEASE_CACHE_DROP_S, SH_LEASE_CACHE_DROP_CEILING_S and SH_LEASE_FPR_ORDER
+# (any other line, a SANDBOX_TOKEN or SANDBOX_ID included, is refused, naming the key and not its
+# value), checked by the rules a bundle's worker.env is; relay-ca.crt, if present, is the relay's CA.
+# The worker id is the template record's `worker` ($SBX_SRV/templates/IMAGE.json, which must exist),
+# and must be a template worker's (sbx_<template>_<12 hex>). The token file must be exactly
 # $SBX_ENV_DIR/workers/<id>.token, a regular file (not a symlink) owned by the user running this
 # script (root), of mode 600, holding a three-part JWS (at most 8192 bytes; checked for shape only,
 # the relay verifies it): the env file names it (SANDBOX_TOKEN_FILE=) and carries no SANDBOX_TOKEN. An --agent install never enables the unit for
@@ -145,15 +145,17 @@
 # builds from (--src, default $SBX_SRV/src: its template-build.sh, install-host.sh and
 # remote-worker/cmd/guest-agent); and with SBX_AGENT_INSTALL=1, SBX_WORKER_BIN and
 # $SBX_BIN_DIR/moca-egress, which the workers it installs run. Then it writes $SBX_ENV_DIR/host-agent.env
-# (0600): the bundle's four lines, SBX_KERNEL, SBX_API_CA_FILE (with api-ca.crt, installed as
+# (0600): the bundle's five lines (BUILD_VM_MEMORY_BOUND among them, #1320), SBX_KERNEL,
+# SBX_API_CA_FILE (with api-ca.crt, installed as
 # host-agent-api-ca.crt), SBX_TEMPLATE_BUILD and SBX_INSTALL_HOST (from --src), followed by the lines of
 # an existing file with any other key, so an operator's own settings (SBX_DISK_FLOOR_GB, SBX_REGISTRY,
 # GOFLAGS, ...) survive a re-run; host-agent.token (0600); worker-defaults.env and relay-ca.crt into
 # $SBX_ENV_DIR/host-agent (0700; each removed when the bundle has none); host-agent.sh as
 # $SBX_LIBEXEC_DIR/sbx-host-agent.sh; the four units (sbx-host-agent.service and .timer,
 # sbx-host-agent-wanted.service and .timer) with this host's paths; and $SBX_SRV/go and $SBX_SRV/home
-# (0700) for the unit's Go caches. It enables both timers, then runs the agent's read-only check
-# (host-agent.sh --check) and exits 1 when that finds the host not ready yet (the install itself is done;
+# (0700) for the unit's Go caches. It enables both timers, then runs the agent's check
+# (host-agent.sh --check: it writes nothing but a trial scope) and exits 1 when that finds the
+# host not ready yet (the install itself is done;
 # fix what the check names and run it again). Its files are the manifest kind `host-agent <path>`;
 # --uninstall-host-agent disables the timers and removes exactly them. The agent's state under $SBX_SRV
 # (snapshots, records, logs, the Go caches) and any worker it installed are left in place.
@@ -243,6 +245,8 @@ DEFAULT_IDLE_CEILING_S=1800
 DEFAULT_CACHE_DROP_S=30
 # SH_LEASE_CACHE_DROP_CEILING_S: microvm-worker's default, for a bundle from before setup.sh wrote it.
 DEFAULT_CACHE_DROP_CEILING_S=1800
+# SH_LEASE_FPR_ORDER (#1349): microvm-worker's default, for a bundle from before setup.sh wrote it.
+DEFAULT_FPR_ORDER=4
 DEFAULT_BUDGET_MB=8192
 # The unit's own values (sbx-worker@.service: SH_STANDBY_DEPTH, SH_MEMORY_RESERVE_MB) and the VMM's
 # fixed per-VM cost outside guest RAM (vmpool.DefaultVMOverheadBytes), for check_snapshot_ram.
@@ -878,10 +882,10 @@ remove_sampler() {
 
 # check_worker_settings ENV_FILE: the deployment's worker settings in a bundle's worker.env or the host
 # bundle's worker-defaults.env, each refused naming the setting and ENV_FILE. Sets W_ADDR, W_IDLE,
-# W_IDLE_CEILING, W_CACHE_DROP and W_CACHE_DROP_CEILING. SH_WORKSPACE_IMAGE_MB is not one: the
-# snapshot decides the workspace image (snapshot_workspace, from check_worker_target).
+# W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING and W_FPR_ORDER. SH_WORKSPACE_IMAGE_MB is not one:
+# the snapshot decides the workspace image (snapshot_workspace, from check_worker_target).
 check_worker_settings() {
-  local env="$1" addr idle ceiling cache_drop cache_drop_ceiling
+  local env="$1" addr idle ceiling cache_drop cache_drop_ceiling fpr_order
   addr="$(env_value RELAY_ADDR "$env")"
   [[ "$addr" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] || die "RELAY_ADDR in $env must be host:port"
   [[ "$(env_value RELAY_TLS "$env")" == true ]] || die "RELAY_TLS in $env must be true"
@@ -905,8 +909,20 @@ check_worker_settings() {
   # microvm-worker's bounds: an owner's floor (vmpool.MinLeaseCacheDrop) to a day.
   [[ "$cache_drop_ceiling" =~ ^[1-9][0-9]{0,4}$ ]] && ((cache_drop_ceiling >= 30 && cache_drop_ceiling <= 86400)) ||
     die "SH_LEASE_CACHE_DROP_CEILING_S in $env must be a whole number of seconds, 30-86400"
+  fpr_order="$(env_value SH_LEASE_FPR_ORDER "$env")"
+  if [[ -z "$fpr_order" ]]; then
+    # Absent (a bundle from before the setting) keeps the worker's default; a line with no value is
+    # an operator's mistake, refused rather than defaulted.
+    if grep -q '^SH_LEASE_FPR_ORDER=' "$env"; then
+      die "SH_LEASE_FPR_ORDER in $env must be a page order from 0 to 10, or kernel"
+    fi
+    fpr_order="$DEFAULT_FPR_ORDER"
+  fi
+  # No leading zero: 0 is an order, not padding, and check_host_value compares the bundle as a string.
+  [[ "$fpr_order" == kernel || "$fpr_order" =~ ^(0|[1-9]|10)$ ]] ||
+    die "SH_LEASE_FPR_ORDER in $env must be a page order from 0 to 10, or kernel"
   W_ADDR="$addr" W_IDLE="$idle" W_IDLE_CEILING="$ceiling" W_CACHE_DROP="$cache_drop"
-  W_CACHE_DROP_CEILING="$cache_drop_ceiling"
+  W_CACHE_DROP_CEILING="$cache_drop_ceiling" W_FPR_ORDER="$fpr_order"
 }
 
 # check_snapshot_arg: --snapshot is given and names a directory, not a path.
@@ -941,7 +957,8 @@ check_worker_target() {
 
 # validate_worker reads and checks the bundle and the flags, setting W_ID, W_TOK, W_CA_SRC (the relay
 # CA to copy, if it exists) and, through check_worker_settings and check_worker_target, W_ADDR, W_IDLE,
-# W_IMAGE_MB, W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING, W_GUEST_MB, W_RECORD and W_TEMPLATE.
+# W_IMAGE_MB, W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING, W_FPR_ORDER, W_GUEST_MB, W_RECORD and
+# W_TEMPLATE.
 # It writes nothing and touches no unit, so a refusal comes before install_egress starts one.
 validate_worker() {
   local env="$BUNDLE/worker.env" id tok
@@ -957,7 +974,7 @@ validate_worker() {
 
 # The keys of the host bundle's worker-defaults.env (see the header): validate_worker's keys of a
 # worker.env, minus SANDBOX_ID and SANDBOX_TOKEN.
-AGENT_DEFAULT_KEYS='RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S'
+AGENT_DEFAULT_KEYS='RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S SH_LEASE_FPR_ORDER'
 # A template worker's id, the relay's shape for a worker that attaches with a worker token:
 # sbx_<template id with - as _>_<12 hex>.
 TEMPLATE_WORKER_RE='^sbx_[a-z0-9_]+_[0-9a-f]{12}$'
@@ -1103,7 +1120,7 @@ check_template_record() {
 
 install_worker() {
   local id="$W_ID" addr="$W_ADDR" tok="$W_TOK" idle="$W_IDLE" image_mb="$W_IMAGE_MB" guest_mb="$W_GUEST_MB" ceiling="$W_IDLE_CEILING" cache_drop="$W_CACHE_DROP" ca=''
-  local cache_drop_ceiling="$W_CACHE_DROP_CEILING" ca_src="$W_CA_SRC"
+  local cache_drop_ceiling="$W_CACHE_DROP_CEILING" fpr_order="$W_FPR_ORDER" ca_src="$W_CA_SRC"
   install -d -m 0700 "$SBX_ENV_DIR" "$SBX_ENV_DIR/workers"
   if [[ -n "$AGENT_DIR" ]]; then
     # The old agent-installed line goes first, so a re-install that dies part way (or a host that
@@ -1142,8 +1159,8 @@ install_worker() {
       # The verify cache under SBX0's own tree, where template-build.sh's seed writes it.
       printf 'SH_VERIFY_CACHE_DIR=%s\n' "$SBX_SRV/verify-cache"
       printf 'SH_MAX_COMMITTED_MB=%s\nSH_WORKSPACE_IDLE=%s\nSH_WORKSPACE_IMAGE_MB=%s\n' "$BUDGET_MB" "$idle" "$image_mb"
-      printf 'SH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\n' \
-        "$ceiling" "$cache_drop" "$cache_drop_ceiling"
+      printf 'SH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\nSH_LEASE_FPR_ORDER=%s\n' \
+        "$ceiling" "$cache_drop" "$cache_drop_ceiling" "$fpr_order"
       [[ -n "$NO_EGRESS" ]] || printf 'MOCA_EGRESS_CONTROL_SOCK=/run/moca-egress/control.sock\n'
     } >"$SBX_ENV_DIR/workers/$id.env"
   )
@@ -1456,7 +1473,7 @@ uninstall_janitor() {
 # The keys of the host bundle's host-agent.env, exactly what setup.sh's write_store_bundles writes, and
 # the ones --host-agent manages besides: an existing host-agent.env line with any other key is the
 # operator's, and is kept.
-HOST_AGENT_BUNDLE_KEYS='SBX_API_URL SBX_HOST_ID SBX_ACTIVE_LIMIT SBX_AGENT_INSTALL'
+HOST_AGENT_BUNDLE_KEYS='SBX_API_URL SBX_HOST_ID SBX_ACTIVE_LIMIT SBX_AGENT_INSTALL BUILD_VM_MEMORY_BOUND'
 HOST_AGENT_MANAGED_KEYS="$HOST_AGENT_BUNDLE_KEYS SBX_KERNEL SBX_API_CA_FILE SBX_TEMPLATE_BUILD SBX_INSTALL_HOST"
 HOST_AGENT_UNITS='sbx-host-agent.service sbx-host-agent.timer sbx-host-agent-wanted.service sbx-host-agent-wanted.timer'
 

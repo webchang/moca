@@ -1,5 +1,5 @@
 ---
-sidebar_position: 2
+sidebar_position: 3
 ---
 
 # Template API
@@ -7,22 +7,17 @@ sidebar_position: 2
 > **Preview.** The template routes of the control plane are implemented but not yet declared
 > Stable; interfaces and limits may change. Known limits: [Limits](../concepts/limits.md).
 
-The REST routes a client calls to create, follow, activate, change and retire templates, with
-their error codes, policy rule ids and quotas. The full contract, every field and every status, is
-[`openapi.yaml`](../../api/openapi.yaml); this page is the map. What the states mean is in
-[Templates, builds and activation](../concepts/templates.md), and the terminal path is
-[Make your own templates](../how-to/templates.md).
+This page lists the REST routes a client calls to create, follow, activate, change and retire
+templates, with their error codes, policy rule ids and quotas. Other pages link here for these.
+The full contract is [`openapi.yaml`](../../api/openapi.yaml). What the states mean is in
+[Templates, builds and activation](../concepts/templates.md), and the `mocactl` commands are in
+[Manage your templates](../how-to/templates.md).
 
 ## Conventions
 
 - **Authentication.** Every route takes an API token as `Authorization: Bearer <token>` (the
-  `sessionToken` scheme in the contract). On the `sandbox` route profile the caller must be
-  enrolled (`403 not_enrolled`); on the `harness` profile any logged-in subject may call the read
-  routes. Every route also answers `401` without a valid token. Neither is repeated below.
-- **Every route profile.** The template, policy and quota routes are served on the `sandbox`,
-  `harness` and `combined` profiles alike. Of the two create routes under "Use", the
-  sandbox create is the `sandbox` profile's and the session create the `harness` profile's;
-  `combined` serves both.
+  `sessionToken` scheme in the contract). The caller must be enrolled (`403 not_enrolled`). Every
+  route also answers `401` without a valid token. Neither is repeated below.
 - **The template store.** The five `GET /v1/templates…` read routes work on any deployment:
   without a template store they list the templates the deployment declares
   (`SH_SANDBOX_TEMPLATES`). Every other route here, `GET /v1/policy` and `GET /v1/quota`
@@ -30,7 +25,7 @@ their error codes, policy rule ids and quotas. The full contract, every field an
 - **Errors** are JSON, `{error, message?, …}`, with a stable `error` code (table below). A refusal
   that may clear by itself carries `Retry-After`. Another subject's `private` template answers
   `404 template_not_found`, as an unknown id does.
-- **Who.** _Client_: an enrolled subject (any logged-in subject on the harness profile). _Owner_:
+- **Who.** _Client_: an enrolled subject. _Owner_:
   the template's owner. _Admin_: a subject with the admin role, who may act on any template.
 
 ## Reads
@@ -111,8 +106,7 @@ template's registered default build and every build of the owner's personal temp
 - Each change writes a provenance record naming who made it and the value before. A change that
   changes nothing (a tag already on the build, a transfer to the current owner) answers
   `record: null`.
-- A retire or a reject is refused `409 build_in_use` while a live sandbox runs on the build or an
-  active session is pinned to it. Both are idempotent, and neither can be undone: a new build is
+- A retire or a reject is refused `409 build_in_use` while a live sandbox runs on the build. Both are idempotent, and neither can be undone: a new build is
   the way back. A retired build's leases go, and the hosts holding it are told to stop its worker
   and then remove it.
 - `deployment` visibility, and a transfer, are refused `409 self_attested` for a template with a
@@ -170,12 +164,11 @@ template's registered default build and every build of the owner's personal temp
   record names the caller.
 - **`stopNow: true`** skips the host's idle grace once no lease is left.
 
-## Use: sandboxes and sessions
+## Use: sandboxes
 
-| Method | Path            | Who                                | Template fields                                                     |
-| ------ | --------------- | ---------------------------------- | ------------------------------------------------------------------- |
-| POST   | `/v1/sandboxes` | enrolled subject (sandbox service) | `{template, activate?}`; `template` is `ID`, `ID:TAG` or `ID@BUILD` |
-| POST   | `/v1/sessions`  | logged-in subject                  | `{sandbox: {template, activate?}}`, with the same reference forms   |
+| Method | Path            | Who                             | Template fields                                                     |
+| ------ | --------------- | ------------------------------- | ------------------------------------------------------------------- |
+| POST   | `/v1/sandboxes` | enrolled subject (Moca Sandbox) | `{template, activate?}`; `template` is `ID`, `ID:TAG` or `ID@BUILD` |
 
 - On a build that is not active, the create takes your lease and answers
   `409 template_not_active` with `readiness` and `Retry-After`: retry the same create after the
@@ -189,7 +182,7 @@ template's registered default build and every build of the owner's personal temp
   attempt.
 - **The token mint** (`POST /v1/sandboxes/{id}/token`, which every Exec needs) refuses an existing
   sandbox on such a build the same way, when the relay does not list its worker. A mint whose
-  worker presence cannot be read answers as before.
+  worker presence cannot be read is not refused.
 - **A worker expected back** (stopped to make room, `readinessReason: preempted`; or after a host
   restart, or after its leases ended) makes the mint a wait, not a token: it takes your lease as a
   first use would (unless you hold one) and answers `409 template_not_active` with `readiness`,
@@ -199,21 +192,21 @@ template's registered default build and every build of the owner's personal temp
   host's inventory lists it, the mint waits too. Retry after the wait: the workspace is kept.
   `mocactl` waits up to 10 minutes (a minute for an MCP tool call). A mint with
   `{"activity": false}` (one that runs no command: `sbx get`, `sbx env`, `sbx rm`'s last step)
-  never waits and takes no lease: it mints as before.
+  never waits and takes no lease.
 - The rest of a sandbox create is unrelated to templates: its `name`, `labels`, lease `mode`,
   `idleTimeoutS` and `cacheDropS`, and its idle lifetime `idleLifetimeS` (at least 3600 s, at most the
   deployment's maximum; `mocactl sbx create --lifetime`). See
-  [Call the sandbox API from your own code](../how-to/direct-api.md).
+  [Call the sandbox API from your own code](direct-api.md).
 
 The host agents' routes (`/v1/hosts/{host}/…`) take each host's own bearer, never a user token;
-operators find them in [the runbook](../../operate/sandbox-service/runbook.md#the-template-host-agent).
+operators find them in [the runbook](../../operate/sandbox-service/runbook.md).
 
 ## Error codes
 
 | HTTP | Code                    | When                                                                                                                                                                                                                                                                                                 | What to do                                                                                         |
 | ---- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | 400  | `invalid_request`       | a malformed body or field; a route that needs the template store on a deployment without one; a cancel of a build not `queued`, `building` or `probing`; removing `default`; a tag moved onto a build that is not registered                                                                         | fix the request; the message names the field                                                       |
-| 400  | `unknown_template`      | a sandbox or session names an unknown id, tag or build, one you cannot see, or a build that is not registered (a rejected one included)                                                                                                                                                              | check `mocactl sbx templates list`                                                                 |
+| 400  | `unknown_template`      | a sandbox names an unknown id, tag or build, one you cannot see, or a build that is not registered (a rejected one included)                                                                                                                                                                         | check `mocactl sbx templates list`                                                                 |
 | 403  | `not_enrolled`          | the caller is not enrolled for sandboxes                                                                                                                                                                                                                                                             | ask your operator to enroll you                                                                    |
 | 403  | `forbidden`             | not the template's owner or an admin, or an admin-only route (a promote, a demote, `GET /v1/template-owners`); a `deactivate` with `all: true` from neither; a widening policy write by an admin not named in the settings                                                                           |                                                                                                    |
 | 403  | `templates_not_enabled` | a create or a new build of a template whose owner has a memory allowance of 0 (never a new build of a system-wide template): "making templates isn't enabled for you on this deployment; ask an admin"                                                                                               | ask an admin for a memory allowance                                                                |
@@ -226,13 +219,13 @@ operators find them in [the runbook](../../operate/sandbox-service/runbook.md#th
 | 409  | `template_not_active`   | a use on a build that is not active; its activation has started unless `activate: false`; on a token mint, the sandbox's worker is not attached (for example `reason: preempted`)                                                                                                                    | retry the same call after `Retry-After`                                                            |
 | 409  | `no_active_slot`        | every host holding the build is at its active limit with leased builds, or (`reason: memory`) has no memory for its worker, or (`reason: not_held`) its host has not listed the new build yet; also on a token mint for a personal build that can't be placed                                        | retry after `Retry-After`                                                                          |
 | 409  | `template_unavailable`  | no registered build under that reference, no host holds it, or (`reason: memfile_mismatch`) every holder reports its memory file wrong; on a create or a token mint, also `reason` `not_installed`, `start_failed` or `install_failed` (with `Retry-After`): the build's host can't start its worker | tell your operator; a rebuild clears a mismatch; after `install_failed`, retry after `Retry-After` |
-| 409  | `build_in_use`          | a retire or reject while a live sandbox runs on the build or an active session is pinned to it                                                                                                                                                                                                       | delete those sandboxes or sessions first                                                           |
+| 409  | `build_in_use`          | a retire or reject while a live sandbox runs on the build                                                                                                                                                                                                                                            | delete those sandboxes first                                                                       |
 | 409  | `quota_changed`         | a `PUT /v1/quota/{subject}` whose `?expect=` is no longer the quota                                                                                                                                                                                                                                  | read again, then write                                                                             |
 | 409  | `policy_changed`        | a `PUT /v1/policy` whose `?expect=` is no longer the policy's digest; the body's `digest` is the current one                                                                                                                                                                                         | read again, redo the change, then write                                                            |
-| 410  | `template_retired`      | a sandbox create, session create or activation through a retired build, tag or template                                                                                                                                                                                                              | choose a live build, or move the tag                                                               |
+| 410  | `template_retired`      | a sandbox create or activation through a retired build, tag or template                                                                                                                                                                                                                              | choose a live build, or move the tag                                                               |
 | 422  | `policy_refused`        | a create failed a policy rule; `rule` names it (below)                                                                                                                                                                                                                                               | fix what the rule names                                                                            |
 | 429  | `quota_exceeded`        | a template quota (`quota` names it: `templates`, `buildsQueued`, `owned`, `active`, `memory`), or the live-sandbox cap (no `quota` field); with `quota: memory`, also `owner`, `limitMib`, `usedMib`, `costMib` and `heldBy`                                                                         | free one, or ask an admin; for `memory`, the owner releases a build in `heldBy`                    |
-| 503  | `maintenance`           | a sandbox create, an activation (a renewal too), or a session create or sandbox-token mint that would take a lease, while an admin holds the deployment in maintenance (live sandboxes keep running)                                                                                                 | retry after `Retry-After`                                                                          |
+| 503  | `maintenance`           | a sandbox create, an activation (a renewal too), or a sandbox-token mint that would take a lease, while an admin holds the deployment in maintenance (live sandboxes keep running)                                                                                                                   | retry after `Retry-After`                                                                          |
 | 503  | `no_build_host`         | a create or a new build on a deployment with no template host (`SH_TEMPLATE_HOSTS`): nothing could ever build it                                                                                                                                                                                     | ask your operator to add a template host                                                           |
 
 The complete list of the control plane's codes is the `Error` schema in
@@ -244,8 +237,7 @@ A `422 policy_refused` names the first rule the create failed in `rule`. `mocact
 create --dry-run` runs the checks that need only the inputs; whether a gate record is trusted, the
 registry is allowed and the quotas, only the server decides. The `X` rules a gated profile adds,
 what the image gate checks, and what to change for each are in
-[The image gate and its rules](image-gate.md); the normative text of the `M` and `X` rules is in
-[the gating rules](../../../deploy/sbx/template-onboarding/governance/GATING-RULES.md).
+[The image gate and its rules](image-gate.md).
 
 | Rule                                                                        | Checks                                                                                                                                                                                                       |
 | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -286,8 +278,8 @@ that snapshot). On a deployment with worker tokens on (`SH_WORKER_TOKENS=1`), tw
 the template record's worker: `W.id`, it is named from the build's handle
 (`sbx_<template id, - as _>_<the first 12 hex after the handle's "b-">`, what
 `template-build.sh --build-tag` names it), and `W.declared`, it is not a declared template's
-worker. With worker tokens off, neither runs. A failed build's reason leads with a code
-([the runbook](../../operate/sandbox-service/runbook.md#the-template-host-agent) lists them).
+worker. With worker tokens off, neither runs. A failed build's reason leads with a code, which
+[the runbook](../../operate/sandbox-service/runbook.md) lists.
 
 ## Quotas
 
@@ -306,21 +298,19 @@ worker. With worker tokens off, neither runs. A failed build's reason leads with
   the sandbox limits and the profiles, each with who may change it; it shows only yours.
 - `memoryMib`, the **memory allowance**, is a whole number of MiB, 0 or more. A build of a
   template you own is charged at its guest RAM plus 128 MiB while anyone holds a live lease on it,
-  or its worker runs or is busy on a host (in its idle grace, or with a live sandbox or a pinned
-  session). A template the deployment declares, and a system-wide one (`kind: system`), is charged
+  or its worker runs or is busy on a host (in its idle grace, or with a live sandbox). A template the deployment declares, and a system-wide one (`kind: system`), is charged
   to nobody, and its activation checks no quota: neither `memoryMib` nor `active`. An override without `memoryMib` has the default's. With neither set it reads as 0
   (`source: unset`) once auto-install is on, and with it off no allowance applies at all.
 - **One rule per lease.** While a template's owner has an allowance, it bounds the leases on that
-  template's builds and `active` does not count them; otherwise your `active` applies as before.
+  template's builds and `active` does not count them; otherwise your `active` quota applies.
 - `GET /v1/quota` shows the allowance as `memory`: `{limitMib, usedMib, source, charged}`, where
   `source` is `subject`, `default` or `unset` and `charged` lists `{template, buildId, costMib}`;
   it is `null` when no allowance rule applies.
 - `owned` is a lifetime cap: a template whose builds all failed or were retired stops counting
   against `templates`, but still counts against `owned`.
 - The live-sandbox cap (3 per subject by default, and a total for the service) is not a template
-  quota, but `GET /v1/quota` shows it as `sandboxes` on the sandbox service
+  quota, but `GET /v1/quota` shows it as `sandboxes` on Moca Sandbox
   ([Limits](../concepts/limits.md)).
 
 Setting quotas and the policy is an admin's job:
-[Self-serve templates and the policy](../../operate/sandbox-service/runbook.md#5-adding-updating-and-removing-a-template)
-in the runbook.
+[Offer templates to every user](../../operate/sandbox-service/offer-templates.md).

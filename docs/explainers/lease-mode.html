@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Lease mode · moca</title>
-<meta name="description" content="Interactive walkthrough of the sandbox service's lease mode: what a lease keeps between commands, and what it costs.">
+<meta name="description" content="Interactive walkthrough of Moca Sandbox's lease mode: what a lease keeps between commands, and what it costs.">
 <script src="https://cdn.tailwindcss.com/3.4.17"></script>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
 <style>
@@ -71,7 +71,7 @@
 <div class="max-w-5xl mx-auto px-0 pb-16">
 
   <header class="pt-10 pb-6">
-    <p class="eyebrow">moca · sandbox service · ADR-0048</p>
+    <p class="eyebrow">Moca Sandbox · ADR-0048</p>
     <h1 class="text-3xl sm:text-4xl font-bold mt-2 tracking-tight">Lease mode</h1>
     <p class="muted mt-3 max-w-2xl leading-relaxed">Per-<span class="mono text-sm">Exec</span> mode gives each Exec a fresh microVM.
       Files persist. Nothing else persists. Repeated CPU-heavy work pays a cold start every time.
@@ -179,7 +179,7 @@
         <h3 class="font-semibold mt-1">Self-operated service</h3>
         <p class="muted text-sm mt-2 leading-relaxed">A build-vs-adopt assessment (2026-11-05) required
         self-operation, your own identity provider, and no vendor control plane. A hosted
-        resident provider does not meet that bound. So the warm guest comes to the sandbox service,
+        resident provider does not meet that bound. So the warm guest comes to Moca Sandbox,
         as an opt-in mode.</p></div>
     </div>
   </section>
@@ -189,7 +189,7 @@
     <a href="https://github.com/rossoctl/moca/blob/main/docs/specs/2026-11-08-sbx-lease-mode-design.md" target="_blank" rel="noopener">Spec (2026-11-08)</a>
     <a href="https://github.com/rossoctl/moca/blob/main/docs/adrs/0035-per-exec-microvm-warm-standby.md" target="_blank" rel="noopener">ADR-0035</a>
     <a href="https://github.com/rossoctl/moca-experiments/issues/21" target="_blank" rel="noopener">E17</a>
-    <span>status: built (v0.11.0); level 1 allowed by default from v0.12.0 (<span class="mono">SH_SANDBOX_MODES_ALLOWED=per-exec,lease</span>)</span>
+    <span>status: built (v0.11.0); level 1 allowed by default from v0.12.0, level 2 from v0.13.0 (<span class="mono">SH_SANDBOX_MODES_ALLOWED=per-exec,lease,lease+processes</span>)</span>
   </footer>
 </div>
 
@@ -377,7 +377,7 @@ function drawConnections(){
 }
 function drawAgent(){
   drawBox(G.agent, 'Coding agent', null);
-  tiny('harness · MCP client', G.agent.x + 16, G.agent.y + 46);
+  tiny('agent · MCP client', G.agent.x + 16, G.agent.y + 46);
   tiny('runs tools, one at a time', G.agent.x + 16, G.agent.y + 64);
 }
 function drawMcp(){
@@ -726,7 +726,7 @@ var L1 = [
 },
 {
   title: 'The MCP server sends keepalives',
-  body: 'The MCP server sends a LeaseKeepalive every 30 s. The keepalive proves that the harness runs. It does not prove that anyone works. The keepalive never resets idle. If no keepalive arrives for 120 s, the lease ends right away.',
+  body: 'The MCP server sends a LeaseKeepalive every 30 s. The keepalive proves that the agent runs. It does not prove that anyone works. The keepalive never resets idle. If no keepalive arrives for 120 s, the lease ends right away.',
   wire: ['MCP server → relay → worker: LeaseKeepalive {sandbox_id} — every 30 s'],
   chips: ['keepalive ≠ activity', 'loss for 120 s → lease end'],
   dur: 4200,
@@ -773,7 +773,7 @@ var L1 = [
 },
 {
   title: 'The next tool result shows the notice',
-  body: 'The MCP server cannot push a message into the harness. The notice rides on the next tool result. The notice gives the reason. sandbox_info shows the same reason. The next Exec starts a cold guest. It pays one cold start.',
+  body: 'The MCP server cannot push a message into the agent. The notice rides on the next tool result. The notice gives the reason. sandbox_info shows the same reason. The next Exec starts a cold guest. It pays one cold start.',
   wire: ['tool result: [sandbox] guest restarted (idle, 14:02):',
          '  /tmp, installs outside /workspace and background processes are gone'],
   chips: ['no silent end', 'one notice per end', 'sandbox_info shows mode, lease state, last reason'],
@@ -793,7 +793,7 @@ var L2 = [
   title: 'The parts, level 2',
   body: 'The sandbox already runs a lease at level 1. Level 2 adds the tracked/ cgroup. It sits under the root cgroup. The end-of-Exec kill does not touch it. The process tools work only at this level. The strict rule holds: only process_start processes survive an Exec.',
   wire: ['level 2 = lease + process_start processes'],
-  chips: ['off until the security review', 'SH_SANDBOX_MODES_ALLOWED', 'SH_LEASE_MAX_PROCESSES = 4'],
+  chips: ['allowed by default; the owner opts in', 'SH_SANDBOX_MODES_ALLOWED', 'SH_LEASE_MAX_PROCESSES = 4'],
   dur: 3800,
   setup: function(){
     scene.mode = 'lease'; scene.epoch = 3;

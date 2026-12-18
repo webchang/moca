@@ -1,17 +1,19 @@
 ---
 sidebar_position: 3
+title: Logging in with an OIDC provider
+description: Let Moca Sandbox users log in through your own OIDC provider instead of GitHub.
 ---
 
 # Logging in with an OIDC provider
 
-The control plane's default identity provider is GitHub's OAuth device flow. A deployment in front
-of any OIDC provider (Keycloak, Dex, Entra ID, your company's SSO) can use the generic OIDC
-provider instead. This guide walks through it with a placeholder issuer, `https://<issuer>`.
+Use this page to let Moca Sandbox users log in through your OIDC provider (Keycloak, Dex, Entra ID,
+your company's SSO) instead of GitHub's OAuth device flow, the default. The examples use a
+placeholder issuer, `https://<issuer>`.
 
 ## How the flow works
 
-mocactl's login is unchanged from its side: it asks the control plane to start a login, opens the
-URL it gets back, and polls. What differs is who completes the login in the middle:
+For `mocactl sbx login`, nothing changes: it asks the control plane to start a login, opens the URL
+it gets back, and polls. What differs is who completes the login in the middle:
 
 ```
 mocactl                    control plane                  OIDC provider
@@ -31,90 +33,107 @@ mocactl                    control plane                  OIDC provider
   │<─── api token + refresh ──│                                │
 ```
 
-The state token mocactl polls with is the same capability a device code is: single-use,
-TTL-bound, and worthless until the control plane has verified a provider-signed `id_token`
-against it. mocactl never sees the client secret or the authorization code — the exchange
-happens entirely server-side, at the control plane's `GET /v1/auth/oidc/callback`.
+The state token `mocactl` polls with works like a device code: single-use, time-limited, and
+worthless until the control plane has verified a provider-signed `id_token` against it.
+`mocactl` never sees the client secret or the authorization code. The exchange happens on the
+server, at the control plane's `GET /v1/auth/oidc/callback`.
 
-**The browser-to-terminal binding.** A verified `id_token` is still not a login: the callback
-page asks for a short code (`XXXX-XXXX`) that the control plane minted at login start and showed
-only in the terminal that started it, and the login settles only when that code is typed (at
-most five tries). Without this, the authorize URL alone would be a capability — an attacker who
-starts a login and gets a victim with a live SSO session at the provider to open the URL would hand the
-attacker a fully verified login as the victim, one click and no code to type. With it, the
-victim lands on the confirmation page and is asked for a code they have never seen.
+**The browser is bound to the terminal.** A verified `id_token` is not yet a login. The callback
+page asks for a short code (`XXXX-XXXX`) that the control plane showed only in the terminal that
+started the login. The login completes only when that code is typed (at most five tries). This
+stops an attacker who starts a login and tricks a victim with a live SSO session into opening the
+URL: the victim is asked for a code they have never seen.
 
-Subjects minted this way are `oidc:<provider sub>` (the provider's stable `sub` claim), so
-`SH_ADMIN_SUBJECTS` and — on the sandbox and combined profiles — `SH_ALLOWED_SUBJECTS` take entries in that
-form. The subject grammar and what each profile admits are in
-[Users, enrollment and roles](../reference/users-and-roles.md).
+Users who log in this way are named `oidc:<provider sub>` (the provider's stable `sub` claim).
+`SBX_ALLOWED_SUBJECTS` and `SBX_ADMIN_SUBJECTS` take entries in that form. A mixed list of
+`github:` and `oidc:` entries is accepted, so a GitHub enrollment survives the switch. The subject
+grammar is in [Users, enrollment and roles](../reference/users-and-roles.md).
 
 ## Registering the application
 
 Register an OIDC client with the provider with:
 
-- **Redirect URI:** the control plane's public callback URL — on OpenShift, the control plane's
-  Route: `https://<cp-route>/v1/auth/oidc/callback`. Providers match redirect URIs exactly, so
-  this must be the URL the browser actually lands on.
-- **Grant type:** authorization code (confidential client — the control plane holds the secret).
-- **Scopes:** `openid email profile` (the default; override with `SH_OIDC_SCOPE`).
-- **Group enrollment (#1282):** `SH_OIDC_GROUP_CLAIM` names the id_token claim carrying the user's groups (w3id: `groups2`), `SH_OIDC_ENROLL_GROUP` the group whose membership enrolls. Decided from the verified id_token at login; the mark rides the signed API token and the refresh family, so leaving the group takes effect at the next login.
+- **Redirect URI:** the control plane's public callback URL, on the **api** Route:
+  `https://<api route host>/v1/auth/oidc/callback` (`SBX_API_HOST`). Providers match redirect URIs
+  exactly, so use the URL the browser actually lands on.
+- **Grant type:** authorization code, as a confidential client (the control plane holds the
+  secret).
+- **Scopes:** `openid email profile` (the default; override with `SBX_OIDC_SCOPE`).
+- **Groups (optional):** to enroll users by group membership, the provider must put the user's
+  groups in an `id_token` claim (w3id: `groups2`). See [Enrolling users by group](#enrolling-users-by-group).
 
-The issuer is the provider's base URL, `https://<issuer>` here. The provider must serve standard discovery (`/.well-known/openid-configuration`) and sign `id_token`s
-with RS256.
+The issuer is the provider's base URL. The provider must serve standard discovery
+(`/.well-known/openid-configuration`) and sign `id_token`s with RS256.
 
 ## Configuring the control plane
 
-```ini
-SH_IDENTITY_PROVIDER=oidc
-SH_OIDC_ISSUER=https://<issuer>
-SH_OIDC_CLIENT_ID=<registered client id>
-SH_OIDC_REDIRECT_URI=https://<cp-route>/v1/auth/oidc/callback
-# The secret is a credential, not an env var in a committed file:
-#   systemd: LoadCredential=SH_OIDC_CLIENT_SECRET:/path
-#   k8s:     a Secret, mounted or resolved like the other CONTROL_PLANE_SECRETS
-SH_OIDC_CLIENT_SECRET=<runtime secret>
-SH_ADMIN_SUBJECTS=oidc:<your sub>          # optional: the admin role
+Set these in the env file you pass to `deploy/sbx/setup.sh`, in place of `SBX_GITHUB_CLIENT_ID`:
+
+```bash
+SBX_IDENTITY_PROVIDER=oidc
+SBX_OIDC_ISSUER=https://<issuer>
+SBX_OIDC_CLIENT_ID=<registered client id>
+SBX_OIDC_REDIRECT_URI=https://<api route host>/v1/auth/oidc/callback
+SBX_ALLOWED_SUBJECTS=oidc:<sub>,oidc:<sub>
+SBX_ADMIN_SUBJECTS=oidc:<your sub>          # optional: the admin role
 ```
 
-On Kubernetes/OpenShift (`deploy/k8s`), expose the control plane behind a Route (TLS — the
-redirect URI must be https) and pass the secret like the other control-plane secrets. The route
-must reach **a single replica or a shared pending-auth store**: the state is parked in the
-control plane's memory, so a callback that load-balances to a different pod than the one that
-issued the state will not find it. Run one replica, or contribute a Redis-backed
-`PendingAuthStore` (see `packages/control-plane/src/oidc.ts`) before scaling out.
+`setup.sh` writes them to `moca-settings` as the control plane's `SH_OIDC_*` keys. The client
+secret is never a setting. Before you run `setup.sh`, put it in a Secret named `moca-oidc`, key
+`SH_OIDC_CLIENT_SECRET`, in the deployment's namespace. `setup.sh` never touches that Secret. For
+example, from a file that holds only the secret:
 
-The pending store is **capped twice**: 10,000 live states bound the control plane's memory, and
-because the login-start route is unauthenticated, each client address may hold at most 20 of them
-(`SH_OIDC_MAX_PENDING_PER_SOURCE`). A client looping starts then gets 429 from its own share while
-everyone else's logins still start; an abandoned start holds its slot for the state TTL (15
-minutes). The address is the socket peer, or, behind a proxy that appends to `X-Forwarded-For`,
-the entry `SH_TRUSTED_PROXY_HOPS` names. `deploy/k8s/setup.sh` writes 1 for the OpenShift Route
-(both settings are sticky `moca-settings` keys), and so does `deploy/sbx/setup.sh` for the sandbox
-service's `sbx-api` Route (`SBX_TRUSTED_PROXY_HOPS`, `SBX_OIDC_MAX_PENDING_PER_SOURCE`); every Route
-to the control plane pins
-`haproxy.router.openshift.io/set-forwarded-headers: append`: the trust relies on the router
-appending, since one that passes a client's own header through would let it pick any address,
-a victim's included. Set the count wherever the control plane sits behind a proxy, or every login
-shares the proxy's address and the per-source bound caps the whole deployment; where every client
-arrives from one address anyway, set `SH_OIDC_MAX_PENDING_PER_SOURCE=0`. A client with many addresses (an IPv6
-prefix, a botnet) can still fill the total cap.
+```bash
+kubectl create secret generic moca-oidc -n <namespace> \
+  --from-file=SH_OIDC_CLIENT_SECRET=<file with the client secret>
+```
+
+Every input, with its rule, is in [Moca Sandbox settings](sandbox-service/settings.md#optional-inputs).
+
+**One control-plane replica.** The control plane keeps each pending login in its own memory, so a
+callback that lands on a different pod than the one that started the login does not find it. The
+deployment runs one replica; keep it that way.
+
+**Pending logins are capped.** At most 10,000 logins can be pending at once, and each client
+address may hold at most 20 of them (`SBX_OIDC_MAX_PENDING_PER_SOURCE`). A client that loops gets
+429 for its own share, while everyone else can still log in. An abandoned login holds its slot for
+15 minutes.
+
+**The client address behind the router.** The client address is the socket peer, or, behind a proxy
+that appends to `X-Forwarded-For`, the entry `SBX_TRUSTED_PROXY_HOPS` names. The default, `1`, is
+the OpenShift router: the api Route sets `haproxy.router.openshift.io/set-forwarded-headers: append`.
+With `0`, every login shares the router's address, and the per-address cap limits the whole
+deployment. Only trust a proxy that appends: one that passes a client's own header through lets the
+client pick any address. Where every client arrives from one address anyway, set
+`SBX_OIDC_MAX_PENDING_PER_SOURCE=0`. Set both in the env file: `setup.sh` rewrites `moca-settings`
+whole, so a hand edit is overwritten at the next run.
+
+## Enrolling users by group
+
+A user must be enrolled to use sandboxes
+([Users, enrollment and roles](../reference/users-and-roles.md#enrollment-and-the-admin-role)).
+With OIDC, membership in one provider group can also enroll a user:
+
+```bash
+SBX_OIDC_GROUP_CLAIM=groups2        # the id_token claim carrying the user's groups
+SBX_OIDC_ENROLL_GROUP=<group>       # membership in this group enrolls
+```
+
+- **It is decided at login,** from the verified `id_token`. Nothing is written to the members
+  store and nothing needs syncing.
+- **The mark rides the signed API token and the refresh family,** so a user who leaves the group
+  stays enrolled until their next login.
+- **A missing claim reads as no groups.** A claim that is absent, or not an array of strings,
+  enrolls nobody; the login itself still succeeds, and the other enrollment sources still apply.
+- **`SBX_OIDC_ENROLL_GROUP` needs `SBX_OIDC_GROUP_CLAIM`.** `setup.sh` refuses the group without
+  its claim before it applies anything, as the control plane would refuse to boot.
 
 ## Logging in
 
-`mocactl login` is the same command, and the rhythm is the device flow's: the terminal shows a
-code, the browser asks for it. The user signs in at the provider (often an existing SSO session), lands on the moca confirmation page, and enters the terminal's code there:
+`mocactl sbx login` is the same command. The terminal shows a URL and a code, and the browser asks
+for the code. The user signs in at the provider (often through an existing SSO session), lands on
+the Moca confirmation page, and enters the terminal's code there. The terminal then says
+`logged in to the sandbox service as <name>`.
 
-```
-$ mocactl login
-Open https://<issuer>/authorize?... and enter the code XY7C-K2M9
-  (valid for 15 minutes, Ctrl-C to cancel)
-logged in as alex@example.com
-```
-
-Sign in at the provider, then enter the terminal's code on the confirmation page the redirect lands
-on — the same paste-and-confirm rhythm as GitHub's device flow.
-
-Everything after the login — refresh rotation, API tokens, session ownership, `mocactl auth
-token` — is identical to the GitHub flow, because none of it knows which provider produced the
-subject.
+Everything after the login works as it does with GitHub: refresh rotation, sandbox tokens and
+`mocactl sbx token`.
